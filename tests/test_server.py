@@ -1,23 +1,14 @@
 import pytest
 import respx
+from conftest import mock_rdap_bootstrap
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from dibs import server
-from dibs.checks import COMPANIES_HOUSE_API, COMPANIES_HOUSE_API_KEY, IANA_RDAP_BOOTSTRAP
-
-BOOTSTRAP = {
-    "services": [
-        [["com"], ["https://rdap.verisign.com/com/v1/"]],
-        [["uk"], ["https://rdap.nominet.uk/uk/"]],
-        [["ai"], ["https://rdap.nic.ai/"]],
-        [["io"], ["https://rdap.nic.io/"]],
-        [["dev"], ["https://pubapi.registry.google/rdap/"]],
-    ]
-}
+from dibs.checks import COMPANIES_HOUSE_API, COMPANIES_HOUSE_API_KEY
 
 
 def mock_rdap(respx_mock: respx.MockRouter) -> None:
-    respx_mock.get(IANA_RDAP_BOOTSTRAP).respond(json=BOOTSTRAP)
+    mock_rdap_bootstrap(respx_mock)
     respx_mock.get(url__regex=r"/domain/").respond(404)
 
 

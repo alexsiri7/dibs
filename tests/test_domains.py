@@ -1,19 +1,11 @@
 import httpx
 import respx
+from conftest import mock_rdap_bootstrap
 
 from dibs.checks import IANA_RDAP_BOOTSTRAP, check_names, rdap_domain_check
 from dibs.models import CheckResult, CheckStatus, DomainStatus, Verdict
 
 CLEAR = CheckResult(status=CheckStatus.CLEAR)
-BOOTSTRAP = {
-    "services": [
-        [["com"], ["https://rdap.verisign.com/com/v1/"]],
-        [["uk"], ["https://rdap.nominet.uk/uk/"]],
-        [["ai"], ["https://rdap.nic.ai/"]],
-        [["io"], ["https://rdap.nic.io/"]],
-        [["dev"], ["https://pubapi.registry.google/rdap/"]],
-    ]
-}
 
 
 def fixed(result):
@@ -23,12 +15,8 @@ def fixed(result):
     return check
 
 
-def mock_bootstrap(respx_mock: respx.MockRouter) -> None:
-    respx_mock.get(IANA_RDAP_BOOTSTRAP).respond(json=BOOTSTRAP)
-
-
 async def test_default_endings(respx_mock: respx.MockRouter) -> None:
-    mock_bootstrap(respx_mock)
+    mock_rdap_bootstrap(respx_mock)
     respx_mock.get(url__regex=r"/domain/").respond(404)
 
     results = await rdap_domain_check("Dibs")
@@ -44,7 +32,7 @@ async def test_default_endings(respx_mock: respx.MockRouter) -> None:
 
 
 async def test_custom_endings(respx_mock: respx.MockRouter) -> None:
-    mock_bootstrap(respx_mock)
+    mock_rdap_bootstrap(respx_mock)
     respx_mock.get(url__regex=r"/domain/").respond(404)
 
     results = await rdap_domain_check("Dibs", endings=(".com", ".dev"))
@@ -53,7 +41,7 @@ async def test_custom_endings(respx_mock: respx.MockRouter) -> None:
 
 
 async def test_label_drops_spaces_and_punctuation(respx_mock: respx.MockRouter) -> None:
-    mock_bootstrap(respx_mock)
+    mock_rdap_bootstrap(respx_mock)
     respx_mock.get(url__regex=r"/domain/").respond(404)
 
     results = await rdap_domain_check("Blue Fern & Co.", endings=(".com",))
@@ -62,7 +50,7 @@ async def test_label_drops_spaces_and_punctuation(respx_mock: respx.MockRouter) 
 
 
 async def test_registered_domain_is_taken_but_not_a_conflict(respx_mock: respx.MockRouter) -> None:
-    mock_bootstrap(respx_mock)
+    mock_rdap_bootstrap(respx_mock)
     respx_mock.get("https://rdap.verisign.com/com/v1/domain/dibs.com").respond(
         json={"objectClassName": "domain", "ldhName": "DIBS.COM"}
     )
@@ -78,7 +66,7 @@ async def test_registered_domain_is_taken_but_not_a_conflict(respx_mock: respx.M
 
 
 async def test_lookup_fails(respx_mock: respx.MockRouter) -> None:
-    mock_bootstrap(respx_mock)
+    mock_rdap_bootstrap(respx_mock)
     respx_mock.get("https://rdap.nic.ai/domain/dibs.ai").mock(side_effect=httpx.ConnectTimeout)
     respx_mock.get("https://rdap.nic.io/domain/dibs.io").respond(503)
     respx_mock.get(url__regex=r"/domain/").respond(404)
@@ -92,7 +80,7 @@ async def test_lookup_fails(respx_mock: respx.MockRouter) -> None:
 
 
 async def test_ending_without_rdap_service_needs_manual_check(respx_mock: respx.MockRouter) -> None:
-    mock_bootstrap(respx_mock)
+    mock_rdap_bootstrap(respx_mock)
     respx_mock.get(url__regex=r"/domain/").respond(404)
 
     [result] = await rdap_domain_check("Dibs", endings=(".xyz",))
@@ -120,7 +108,7 @@ async def test_bootstrap_malformed_means_check_manually(respx_mock: respx.MockRo
 
 
 async def test_only_reads(respx_mock: respx.MockRouter) -> None:
-    mock_bootstrap(respx_mock)
+    mock_rdap_bootstrap(respx_mock)
     respx_mock.get(url__regex=r"/domain/").respond(404)
 
     await rdap_domain_check("Dibs")
