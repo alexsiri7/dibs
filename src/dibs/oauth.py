@@ -26,11 +26,27 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import urlencode
 
-import httpx
 import jwt
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
+from dibs.google_oidc import (
+    GOOGLE_AUTHORIZE_URL,
+    GOOGLE_CLIENT_ID,
+    GOOGLE_CLIENT_SECRET,  # noqa: F401 (re-exported as oauth.GOOGLE_CLIENT_SECRET)
+    GOOGLE_TOKEN_URL,  # noqa: F401 (re-exported as oauth.GOOGLE_TOKEN_URL)
+    exchange_google_code,
+)
+from dibs.oauth_store import (
+    MAX_PENDING,  # noqa: F401 (re-exported as oauth.MAX_PENDING)
+    PENDING_TTL,  # noqa: F401 (re-exported as oauth.PENDING_TTL)
+    StoreFullError,
+    _auth_codes,
+    _pending_logins,
+    _purge_expired,  # noqa: F401 (re-exported as oauth._purge_expired)
+    _store,
+    _take,
+)
 from dibs.server import mcp
 
 logger = logging.getLogger(__name__)
@@ -38,26 +54,15 @@ logger = logging.getLogger(__name__)
 SECRET_KEY = "SECRET_KEY"
 ALLOWED_EMAIL = "ALLOWED_EMAIL"
 PUBLIC_BASE_URL = "PUBLIC_BASE_URL"
-GOOGLE_CLIENT_ID = "GOOGLE_CLIENT_ID"
-GOOGLE_CLIENT_SECRET = "GOOGLE_CLIENT_SECRET"
-
-GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
-GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 ACCESS_TOKEN_TTL = 60 * 60 * 24 * 7
 REFRESH_TOKEN_TTL = 60 * 60 * 24 * 30
-PENDING_TTL = 60 * 10
-MAX_PENDING = 1000
 
 SCOPE = "mcp"
 
 
 class NotConfiguredError(Exception):
     """A required environment variable is unset."""
-
-
-class StoreFullError(Exception):
-    """Too many logins are in progress."""
 
 
 def _env(name: str) -> str:
@@ -88,28 +93,6 @@ def _unavailable_as_503(handler: Handler) -> Handler:
         )
 
     return wrapper
-
-
-_pending_logins: dict[str, dict[str, Any]] = {}
-_auth_codes: dict[str, dict[str, Any]] = {}
-
-
-def _purge_expired(store: dict[str, dict[str, Any]]) -> None:
-    now = time.time()
-    for key in [k for k, v in store.items() if v["expires_at"] <= now]:
-        del store[key]
-
-
-def _store(store: dict[str, dict[str, Any]], key: str, value: dict[str, Any]) -> None:
-    _purge_expired(store)
-    if len(store) >= MAX_PENDING:
-        raise StoreFullError
-    store[key] = {**value, "expires_at": time.time() + PENDING_TTL}
-
-
-def _take(store: dict[str, dict[str, Any]], key: str) -> dict[str, Any] | None:
-    _purge_expired(store)
-    return store.pop(key, None)
 
 
 def _email_allowed(email: str) -> bool:
@@ -180,45 +163,6 @@ def _bad_request(description: str) -> JSONResponse:
     return JSONResponse(
         {"error": "invalid_request", "error_description": description}, status_code=400
     )
-
-
-async def exchange_google_code(code: str, redirect_uri: str) -> dict[str, str] | None:
-    """Exchange a Google auth code; return ``{"sub", "email"}`` only for the allowed account."""
-    data = {
-        "code": code,
-        "client_id": _env(GOOGLE_CLIENT_ID),
-        "client_secret": _env(GOOGLE_CLIENT_SECRET),
-        "redirect_uri": redirect_uri,
-        "grant_type": "authorization_code",
-    }
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            response = await client.post(GOOGLE_TOKEN_URL, data=data)
-        if response.status_code != 200:
-            logger.warning("Google token exchange returned %s", response.status_code)
-            return None
-        id_token = response.json().get("id_token")
-    except (httpx.HTTPError, ValueError, AttributeError) as exc:
-        logger.warning("Google token exchange failed: %s", type(exc).__name__)
-        return None
-    if not id_token:
-        logger.warning("Google token response has no id_token")
-        return None
-    try:
-        # Unverified is safe only because this came straight from Google's token endpoint over
-        # TLS (OIDC Core §3.1.3.7). Never accept an id_token from the client.
-        claims = jwt.decode(id_token, options={"verify_signature": False})
-    except jwt.PyJWTError:
-        logger.warning("Google id_token could not be decoded")
-        return None
-    sub, email = claims.get("sub"), claims.get("email")
-    if not sub or not email:
-        logger.warning("Google id_token lacks sub or email")
-        return None
-    if claims.get("email_verified") is not True or not _email_allowed(email):
-        logger.warning("Refused sign-in for %s", email)
-        return None
-    return {"sub": str(sub), "email": str(email)}
 
 
 def _allowed_redirect_uri(uri: Any) -> bool:
