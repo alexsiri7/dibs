@@ -81,6 +81,10 @@ def _base_url() -> str:
     return _env(PUBLIC_BASE_URL).rstrip("/")
 
 
+def _callback_url(base: str) -> str:
+    return f"{base}/oauth/callback"
+
+
 Handler = Callable[[Request], Awaitable[Response]]
 
 
@@ -282,7 +286,7 @@ async def authorize(request: Request) -> Response:
     )
     google_params = {
         "client_id": google_client_id,
-        "redirect_uri": f"{base}/oauth/callback",
+        "redirect_uri": _callback_url(base),
         "response_type": "code",
         "scope": "openid email",
         "state": flow_key,
@@ -305,7 +309,7 @@ async def callback(request: Request) -> Response:
     if login is None:
         return _bad_request("Invalid or expired login")
 
-    user = await exchange_google_code(code, f"{base}/oauth/callback")
+    user = await exchange_google_code(code, _callback_url(base))
     if user is None:
         return JSONResponse(
             {
