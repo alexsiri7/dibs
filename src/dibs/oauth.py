@@ -40,7 +40,8 @@ from dibs.google_oidc import (
 from dibs.oauth_store import (
     MAX_PENDING,  # noqa: F401 (re-exported as oauth.MAX_PENDING)
     PENDING_TTL,  # noqa: F401 (re-exported as oauth.PENDING_TTL)
-    StoreFullError,
+    OAuthUnavailableError,
+    StoreFullError,  # noqa: F401 (re-exported as oauth.StoreFullError)
     _auth_codes,
     _pending_logins,
     _purge_expired,  # noqa: F401 (re-exported as oauth._purge_expired)
@@ -61,8 +62,12 @@ REFRESH_TOKEN_TTL = 60 * 60 * 24 * 30
 SCOPE = "mcp"
 
 
-class NotConfiguredError(Exception):
+class NotConfiguredError(OAuthUnavailableError):
     """A required environment variable is unset."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.description = f"{name} is not set"
 
 
 def _env(name: str) -> str:
@@ -84,10 +89,8 @@ def _unavailable_as_503(handler: Handler) -> Handler:
     async def wrapper(request: Request) -> Response:
         try:
             return await handler(request)
-        except NotConfiguredError as exc:
-            description = f"{exc.args[0]} is not set"
-        except StoreFullError:
-            description = "Too many sign-ins in progress; try again shortly"
+        except OAuthUnavailableError as exc:
+            description = exc.description
         return JSONResponse(
             {"error": "server_error", "error_description": description}, status_code=503
         )

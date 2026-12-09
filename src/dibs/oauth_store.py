@@ -7,8 +7,16 @@ PENDING_TTL = 60 * 10
 MAX_PENDING = 1000
 
 
-class StoreFullError(Exception):
+class OAuthUnavailableError(Exception):
+    """Base for conditions that make an OAuth endpoint temporarily unavailable."""
+
+    description: str
+
+
+class StoreFullError(OAuthUnavailableError):
     """Too many logins are in progress."""
+
+    description = "Too many sign-ins in progress; try again shortly"
 
 
 _pending_logins: dict[str, dict[str, Any]] = {}
