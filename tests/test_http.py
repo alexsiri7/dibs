@@ -63,18 +63,20 @@ async def register(client: httpx.AsyncClient) -> str:
     return response.json()["client_id"]
 
 
-async def sign_in(client: httpx.AsyncClient) -> httpx.Response:
-    """Register, authorize and come back from Google; return the callback response."""
-    client_id = await register(client)
+async def sign_in(
+    client: httpx.AsyncClient, client_id: str | None = None, **params: str
+) -> httpx.Response:
+    """Authorize (registering a client unless given one) and come back from Google."""
     authorize = await client.get(
         "/oauth/authorize",
         params={
             "response_type": "code",
-            "client_id": client_id,
+            "client_id": client_id or await register(client),
             "redirect_uri": CLIENT_REDIRECT,
             "state": "client-state",
             "code_challenge": challenge(VERIFIER),
             "code_challenge_method": "S256",
+            **params,
         },
     )
     assert authorize.status_code == 302
@@ -93,10 +95,11 @@ def issued_code(callback: httpx.Response) -> str:
     return query["code"][0]
 
 
-def token_form(code: str, verifier: str = VERIFIER) -> dict[str, str]:
+def token_form(code: str, client_id: str, verifier: str = VERIFIER) -> dict[str, str]:
     return {
         "grant_type": "authorization_code",
         "code": code,
+        "client_id": client_id,
         "redirect_uri": CLIENT_REDIRECT,
         "code_verifier": verifier,
     }
@@ -123,10 +126,29 @@ async def test_mcp_without_token_is_401_with_resource_metadata(
     )
 
 
-def expired_access_token() -> str:
+def access_token(**claims: object) -> str:
     now = int(time.time())
-    claims = {"sub": "g-123", "email": OWNER, "typ": "access", "iat": now - 20, "exp": now - 10}
-    return jwt.encode(claims, SECRET, algorithm="HS256")
+    return jwt.encode(
+        {
+            "iss": BASE,
+            "aud": f"{BASE}/mcp",
+            "sub": "g-123",
+            "email": OWNER,
+            "typ": "access",
+            "iat": now,
+            "exp": now + 60,
+            **claims,
+        },
+        SECRET,
+        algorithm="HS256",
+    )
+
+
+def without(token: str, *names: str) -> str:
+    claims = jwt.decode(token, options={"verify_signature": False})
+    return jwt.encode(
+        {k: v for k, v in claims.items() if k not in names}, SECRET, algorithm="HS256"
+    )
 
 
 @pytest.mark.parametrize(
@@ -140,11 +162,17 @@ def expired_access_token() -> str:
             False,
             id="other-key",
         ),
-        pytest.param(expired_access_token, False, id="expired"),
+        pytest.param(lambda: access_token(exp=int(time.time()) - 10), False, id="expired"),
+        pytest.param(lambda: access_token(iss="https://other.example"), False, id="other-iss"),
+        pytest.param(lambda: access_token(aud="https://other.example/mcp"), False, id="other-aud"),
+        pytest.param(lambda: without(access_token(), "iss"), False, id="no-iss"),
+        pytest.param(lambda: without(access_token(), "aud"), False, id="no-aud"),
         pytest.param(
             lambda: oauth.create_access_token("g-9", "someone@else.com"), False, id="other-email"
         ),
-        pytest.param(lambda: oauth.create_refresh_token("g-123", OWNER), False, id="refresh"),
+        pytest.param(
+            lambda: oauth.create_refresh_token("g-123", OWNER, "client-1"), False, id="refresh"
+        ),
         pytest.param(
             lambda: oauth.create_access_token("g-123", OWNER), True, id="allowed-email-unset"
         ),
@@ -204,20 +232,29 @@ async def test_sign_in_flow_for_allowed_account(
         json={"id_token": google_id_token("Owner@Example.com", iss=iss)}
     )
 
-    code = issued_code(await sign_in(client))
-    tokens = await client.post("/oauth/token", data=token_form(code))
+    client_id = await register(client)
+    resource = f"{BASE}/mcp"
+    code = issued_code(await sign_in(client, client_id, scope="claudeai", resource=resource))
+    tokens = await client.post(
+        "/oauth/token", data={**token_form(code, client_id), "resource": resource}
+    )
 
     assert tokens.status_code == 200
+    assert tokens.json()["scope"] == oauth.SCOPE
     assert oauth.verify_access_token(tokens.json()["access_token"])
 
     refreshed = await client.post(
         "/oauth/token",
-        data={"grant_type": "refresh_token", "refresh_token": tokens.json()["refresh_token"]},
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": tokens.json()["refresh_token"],
+            "client_id": client_id,
+        },
     )
     assert refreshed.status_code == 200
     assert oauth.verify_access_token(refreshed.json()["access_token"])
 
-    reused = await client.post("/oauth/token", data=token_form(code))
+    reused = await client.post("/oauth/token", data=token_form(code, client_id))
     assert reused.status_code == 400
     assert reused.json()["error"] == "invalid_grant"
 
@@ -267,12 +304,118 @@ async def test_token_rejects_wrong_pkce_verifier(
     oauth_env: None, client: httpx.AsyncClient, respx_mock: respx.MockRouter
 ) -> None:
     respx_mock.post(oauth.GOOGLE_TOKEN_URL).respond(json={"id_token": google_id_token(OWNER)})
-    code = issued_code(await sign_in(client))
+    client_id = await register(client)
+    code = issued_code(await sign_in(client, client_id))
 
-    response = await client.post("/oauth/token", data=token_form(code, verifier="w" * 64))
+    response = await client.post(
+        "/oauth/token", data=token_form(code, client_id, verifier="w" * 64)
+    )
 
     assert response.status_code == 400
     assert response.json()["error"] == "invalid_grant"
+
+
+@pytest.mark.parametrize("problem", ["missing", "other-client"])
+async def test_token_rejects_missing_or_other_client_id(
+    oauth_env: None, client: httpx.AsyncClient, respx_mock: respx.MockRouter, problem: str
+) -> None:
+    respx_mock.post(oauth.GOOGLE_TOKEN_URL).respond(json={"id_token": google_id_token(OWNER)})
+    client_id = await register(client)
+    code = issued_code(await sign_in(client, client_id))
+    form = token_form(code, client_id)
+    if problem == "missing":
+        del form["client_id"]
+    else:
+        other = await client.post(
+            "/oauth/register",
+            json={"redirect_uris": [CLIENT_REDIRECT, "https://other.example/callback"]},
+        )
+        form["client_id"] = other.json()["client_id"]
+
+    response = await client.post("/oauth/token", data=form)
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_grant"
+    assert "access_token" not in response.json()
+
+
+@pytest.mark.parametrize("client_id", [None, "client-2"], ids=["missing", "other-client"])
+async def test_refresh_rejects_missing_or_other_client_id(
+    oauth_env: None, client: httpx.AsyncClient, client_id: str | None
+) -> None:
+    form = {
+        "grant_type": "refresh_token",
+        "refresh_token": oauth.create_refresh_token("g-123", OWNER, "client-1"),
+    }
+    if client_id is not None:
+        form["client_id"] = client_id
+
+    response = await client.post("/oauth/token", data=form)
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_grant"
+    assert "access_token" not in response.json()
+
+
+async def test_authorize_rejects_another_resource(
+    oauth_env: None, client: httpx.AsyncClient
+) -> None:
+    response = await client.get(
+        "/oauth/authorize",
+        params={
+            "response_type": "code",
+            "client_id": await register(client),
+            "redirect_uri": CLIENT_REDIRECT,
+            "code_challenge": challenge(VERIFIER),
+            "code_challenge_method": "S256",
+            "resource": "https://other.example/mcp",
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_target"
+    assert "location" not in response.headers
+
+
+async def test_token_rejects_another_resource(oauth_env: None, client: httpx.AsyncClient) -> None:
+    response = await client.post(
+        "/oauth/token",
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": oauth.create_refresh_token("g-123", OWNER, "client-1"),
+            "resource": "https://other.example/mcp",
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_target"
+    assert "access_token" not in response.json()
+
+
+async def test_register_grants_only_what_the_server_supports(
+    oauth_env: None, client: httpx.AsyncClient
+) -> None:
+    response = await client.post(
+        "/oauth/register",
+        json={
+            "redirect_uris": [CLIENT_REDIRECT],
+            "client_name": "<script>",
+            "grant_types": ["client_credentials"],
+            "response_types": ["token"],
+            "token_endpoint_auth_method": "private_key_jwt",
+            "scope": "admin",
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert body["redirect_uris"] == [CLIENT_REDIRECT]
+    assert body["grant_types"] == ["authorization_code", "refresh_token"]
+    assert body["response_types"] == ["code"]
+    assert body["token_endpoint_auth_method"] == "none"
+    assert body["scope"] == oauth.SCOPE
+    assert "<script>" not in response.text
 
 
 @pytest.mark.parametrize("problem", ["unregistered-redirect", "forged-client"])
@@ -340,7 +483,7 @@ async def test_callback_reports_missing_allowed_email(
 async def test_refresh_reports_missing_allowed_email(
     oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    refresh_token = oauth.create_refresh_token("g-123", OWNER)
+    refresh_token = oauth.create_refresh_token("g-123", OWNER, "client-1")
     monkeypatch.delenv(oauth.ALLOWED_EMAIL)
 
     response = await client.post(
