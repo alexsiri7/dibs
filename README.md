@@ -18,7 +18,7 @@ Dibs only ever reads public registers. It never registers, buys, reserves or oth
 
 ## Status
 
-The MCP server exposes one tool, `check_names`: give it a list of candidate names and, optionally, the domain endings to try (with the leading dot, e.g. `.dev`) and the suffixes to try when a name is taken at Companies House.
+The MCP server exposes one tool, `check_names`: give it a list of candidate names and, optionally, the domain endings to try (with the leading dot, e.g. `.dev`) and the suffixes to try when a name is taken at Companies House. One call takes up to 20 names (each up to 160 characters), 10 endings and 5 suffixes; larger batches are refused, so split them.
 
 The hosted server is meant to be added to Claude.ai as a custom connector at `https://dibs.interstellarai.net/mcp`, signing in with the owner's Google account (see "Deploying" below). Access tokens last an hour and Claude.ai renews them, but a sign-in lasts at most 90 days before Google sign-in is needed again.
 

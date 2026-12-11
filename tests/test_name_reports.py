@@ -1,7 +1,10 @@
+import asyncio
+
 import pytest
 import respx
 from pydantic import ValidationError
 
+from dibs import checks
 from dibs.checks import (
     COMPANIES_HOUSE_API,
     COMPANIES_HOUSE_API_KEY,
@@ -193,6 +196,28 @@ async def test_variants_are_not_suffixed_again() -> None:
 
     assert [v.verdict for v in r.variants] == [Verdict.CONFLICT, Verdict.CONFLICT]
     assert all(v.variants == [] for v in r.variants)
+
+
+async def test_only_a_few_names_are_checked_at_once() -> None:
+    in_flight = most_in_flight = 0
+
+    async def company_check(name: str) -> CheckResult:
+        nonlocal in_flight, most_in_flight
+        in_flight += 1
+        most_in_flight = max(most_in_flight, in_flight)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        in_flight -= 1
+        return COMPANY_CONFLICT if name == "Name 0" else CLEAR
+
+    names = [f"Name {i}" for i in range(10)]
+    reports = await check_names(
+        names, company_check=company_check, domain_check=fixed([]), trademark_check=fixed(CLEAR)
+    )
+
+    assert most_in_flight == checks._MAX_CONCURRENT_CHECKS
+    assert [r.name for r in reports] == names
+    assert [v.name for v in reports[0].variants] == ["Name 0 Labs", "Name 0 Studio"]
 
 
 @pytest.mark.parametrize(

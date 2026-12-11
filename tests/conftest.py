@@ -1,9 +1,10 @@
+import asyncio
 from collections.abc import Iterator
 
 import pytest
 import respx
 
-from dibs import oauth_store
+from dibs import checks, oauth_store
 from dibs.checks import COMPANIES_HOUSE_API_KEY, IANA_RDAP_BOOTSTRAP
 
 BOOTSTRAP = {
@@ -29,6 +30,13 @@ def empty_oauth_stores() -> Iterator[None]:
     oauth_store._auth_codes.clear()
     yield
     oauth_store._auth_codes.clear()
+
+
+@pytest.fixture(autouse=True)
+def fresh_rdap_bootstrap_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The RDAP bootstrap is cached in a module global, and its lock binds to one event loop."""
+    monkeypatch.setattr(checks, "_rdap_services_cache", None)
+    monkeypatch.setattr(checks, "_rdap_services_lock", asyncio.Lock())
 
 
 def mock_rdap_bootstrap(respx_mock: respx.MockRouter) -> None:
