@@ -11,7 +11,7 @@ import pytest
 import respx
 from uvicorn.logging import AccessFormatter
 
-from dibs import app, oauth, oauth_store
+from dibs import app, config, google_oidc, oauth, oauth_store
 from dibs.server import mcp
 
 SECRET = "s" * 48
@@ -23,13 +23,13 @@ VERIFIER = "v" * 64
 
 @pytest.fixture
 def oauth_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(oauth.SECRET_KEY, SECRET)
-    monkeypatch.setenv(oauth.ALLOWED_EMAIL, OWNER)
-    monkeypatch.setenv(oauth.GOOGLE_CLIENT_ID, "google-client")
-    monkeypatch.setenv(oauth.GOOGLE_CLIENT_SECRET, "google-secret")
-    monkeypatch.setenv(oauth.PUBLIC_BASE_URL, BASE)
-    monkeypatch.delenv(oauth.ALLOWED_GOOGLE_SUB, raising=False)
-    monkeypatch.delenv(oauth.TOKENS_NOT_BEFORE, raising=False)
+    monkeypatch.setenv(config.SECRET_KEY, SECRET)
+    monkeypatch.setenv(config.ALLOWED_EMAIL, OWNER)
+    monkeypatch.setenv(config.GOOGLE_CLIENT_ID, "google-client")
+    monkeypatch.setenv(config.GOOGLE_CLIENT_SECRET, "google-secret")
+    monkeypatch.setenv(config.PUBLIC_BASE_URL, BASE)
+    monkeypatch.delenv(config.ALLOWED_GOOGLE_SUB, raising=False)
+    monkeypatch.delenv(config.TOKENS_NOT_BEFORE, raising=False)
 
 
 @pytest.fixture
@@ -216,7 +216,7 @@ async def test_mcp_rejects_bad_tokens(
 ) -> None:
     token = make_token()
     if unset_allowed_email:
-        monkeypatch.delenv(oauth.ALLOWED_EMAIL)
+        monkeypatch.delenv(config.ALLOWED_EMAIL)
 
     response = await client.post("/mcp", json={}, headers={"Authorization": f"Bearer {token}"})
 
@@ -250,7 +250,7 @@ async def test_mcp_matches_the_public_host_case_insensitively(
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b""})
 
-    monkeypatch.setenv(oauth.PUBLIC_BASE_URL, "https://Dibs.Example")
+    monkeypatch.setenv(config.PUBLIC_BASE_URL, "https://Dibs.Example")
     transport = httpx.ASGITransport(app=app.require_auth(stub))
     async with httpx.AsyncClient(transport=transport, base_url=BASE) as c:
         token = oauth.create_access_token("g-123", OWNER)
@@ -298,7 +298,7 @@ async def test_mcp_needs_public_base_url_to_accept_any_host(
     oauth_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     token = oauth.create_access_token("g-123", OWNER)
-    monkeypatch.delenv(oauth.PUBLIC_BASE_URL)
+    monkeypatch.delenv(config.PUBLIC_BASE_URL)
     transport = httpx.ASGITransport(app=app.build_app())
     async with httpx.AsyncClient(transport=transport, base_url=BASE) as c:
         response = await c.post("/mcp", headers={"Authorization": f"Bearer {token}"})
@@ -370,7 +370,7 @@ async def test_discovery_metadata(oauth_env: None, client: httpx.AsyncClient) ->
 async def test_sign_in_flow_for_allowed_account(
     oauth_env: None, client: httpx.AsyncClient, respx_mock: respx.MockRouter, iss: str
 ) -> None:
-    respx_mock.post(oauth.GOOGLE_TOKEN_URL).respond(
+    respx_mock.post(google_oidc.GOOGLE_TOKEN_URL).respond(
         json={"id_token": google_id_token("Owner@Example.com", iss=iss)}
     )
 
@@ -412,7 +412,7 @@ async def test_authorize_flood_does_not_block_sign_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(oauth_store, "MAX_PENDING", 2)
-    respx_mock.post(oauth.GOOGLE_TOKEN_URL).respond(json={"id_token": google_id_token(OWNER)})
+    respx_mock.post(google_oidc.GOOGLE_TOKEN_URL).respond(json={"id_token": google_id_token(OWNER)})
     attacker = await register(client)
     for _ in range(5):
         await authorize(client, attacker)
@@ -504,14 +504,14 @@ async def test_tokens_issued_before_tokens_not_before_are_refused(
     access_token = oauth.create_access_token("g-123", OWNER)
     refresh_token = oauth.create_refresh_token("g-123", OWNER, "client-1")
 
-    monkeypatch.setenv(oauth.TOKENS_NOT_BEFORE, str(int(time.time()) + 60))
+    monkeypatch.setenv(config.TOKENS_NOT_BEFORE, str(int(time.time()) + 60))
     assert oauth.verify_access_token(access_token) is None
     refused = await refresh(client, refresh_token)
     assert refused.status_code == 400
     assert refused.json()["error"] == "invalid_grant"
     await authorize(client, client_id)
 
-    monkeypatch.setenv(oauth.TOKENS_NOT_BEFORE, str(int(time.time()) - 60))
+    monkeypatch.setenv(config.TOKENS_NOT_BEFORE, str(int(time.time()) - 60))
     assert oauth.verify_access_token(access_token)
     assert (await refresh(client, refresh_token)).status_code == 200
 
@@ -521,10 +521,10 @@ async def test_invalid_tokens_not_before_fails_closed(
 ) -> None:
     access_token = oauth.create_access_token("g-123", OWNER)
     refresh_token = oauth.create_refresh_token("g-123", OWNER, "client-1")
-    monkeypatch.setenv(oauth.TOKENS_NOT_BEFORE, "yesterday")
+    monkeypatch.setenv(config.TOKENS_NOT_BEFORE, "yesterday")
 
     assert oauth.verify_access_token(access_token) is None
-    assert_unconfigured(await refresh(client, refresh_token), oauth.TOKENS_NOT_BEFORE)
+    assert_unconfigured(await refresh(client, refresh_token), config.TOKENS_NOT_BEFORE)
 
 
 @pytest.mark.parametrize(
@@ -545,23 +545,53 @@ async def test_other_google_accounts_are_refused(
     monkeypatch: pytest.MonkeyPatch,
     id_token: str,
 ) -> None:
-    monkeypatch.setenv(oauth.ALLOWED_GOOGLE_SUB, "g-123")
-    respx_mock.post(oauth.GOOGLE_TOKEN_URL).respond(json={"id_token": id_token})
+    monkeypatch.setenv(config.ALLOWED_GOOGLE_SUB, "g-123")
+    respx_mock.post(google_oidc.GOOGLE_TOKEN_URL).respond(json={"id_token": id_token})
 
     with caplog.at_level(logging.DEBUG):
         callback = await sign_in(client)
 
     assert callback.status_code == 403
     assert "location" not in callback.headers
-    assert oauth._auth_codes == {}
+    assert oauth_store._auth_codes == {}
     refused_email = jwt.decode(id_token, options={"verify_signature": False})["email"]
     assert refused_email not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "google_response",
+    [
+        pytest.param(httpx.Response(500), id="token-endpoint-error"),
+        pytest.param(httpx.ConnectError("unreachable"), id="network-error"),
+        pytest.param(httpx.Response(200, text="<html>"), id="not-json"),
+        pytest.param(httpx.Response(200, json={}), id="no-id-token"),
+        pytest.param(httpx.Response(200, json={"id_token": "garbage"}), id="undecodable"),
+        pytest.param(httpx.Response(200, json={"id_token": google_id_token("")}), id="no-email"),
+        pytest.param(
+            httpx.Response(200, json={"id_token": google_id_token(OWNER, sub="")}), id="no-sub"
+        ),
+    ],
+)
+async def test_google_failures_are_server_errors_not_refusals(
+    oauth_env: None,
+    client: httpx.AsyncClient,
+    respx_mock: respx.MockRouter,
+    google_response: httpx.Response | Exception,
+) -> None:
+    respx_mock.post(google_oidc.GOOGLE_TOKEN_URL).mock(side_effect=[google_response])
+
+    callback = await sign_in(client)
+
+    assert callback.status_code == 503
+    assert callback.json()["error"] == "server_error"
+    assert "location" not in callback.headers
+    assert oauth_store._auth_codes == {}
 
 
 def test_access_tokens_for_another_google_sub_are_refused(
     oauth_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv(oauth.ALLOWED_GOOGLE_SUB, "g-123")
+    monkeypatch.setenv(config.ALLOWED_GOOGLE_SUB, "g-123")
 
     assert oauth.verify_access_token(oauth.create_access_token("g-123", OWNER))
     assert oauth.verify_access_token(oauth.create_access_token("g-999", OWNER)) is None
@@ -570,7 +600,7 @@ def test_access_tokens_for_another_google_sub_are_refused(
 async def test_token_rejects_wrong_pkce_verifier(
     oauth_env: None, client: httpx.AsyncClient, respx_mock: respx.MockRouter
 ) -> None:
-    respx_mock.post(oauth.GOOGLE_TOKEN_URL).respond(json={"id_token": google_id_token(OWNER)})
+    respx_mock.post(google_oidc.GOOGLE_TOKEN_URL).respond(json={"id_token": google_id_token(OWNER)})
     client_id = await register(client)
     code = issued_code(await sign_in(client, client_id))
 
@@ -586,7 +616,7 @@ async def test_token_rejects_wrong_pkce_verifier(
 async def test_token_rejects_missing_or_other_client_id(
     oauth_env: None, client: httpx.AsyncClient, respx_mock: respx.MockRouter, problem: str
 ) -> None:
-    respx_mock.post(oauth.GOOGLE_TOKEN_URL).respond(json={"id_token": google_id_token(OWNER)})
+    respx_mock.post(google_oidc.GOOGLE_TOKEN_URL).respond(json={"id_token": google_id_token(OWNER)})
     client_id = await register(client)
     code = issued_code(await sign_in(client, client_id))
     form = token_form(code, client_id)
@@ -757,7 +787,7 @@ async def test_oauth_endpoints_report_missing_config_without_naming_it(
     oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client_id = await register(client)
-    monkeypatch.delenv(oauth.GOOGLE_CLIENT_ID)
+    monkeypatch.delenv(config.GOOGLE_CLIENT_ID)
 
     response = await client.get(
         "/oauth/authorize",
@@ -768,7 +798,7 @@ async def test_oauth_endpoints_report_missing_config_without_naming_it(
         },
     )
 
-    assert_unconfigured(response, oauth.GOOGLE_CLIENT_ID)
+    assert_unconfigured(response, config.GOOGLE_CLIENT_ID)
 
 
 async def test_callback_reports_missing_allowed_email_without_naming_it(
@@ -777,55 +807,55 @@ async def test_callback_reports_missing_allowed_email_without_naming_it(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    respx_mock.post(oauth.GOOGLE_TOKEN_URL).respond(json={"id_token": google_id_token(OWNER)})
-    monkeypatch.delenv(oauth.ALLOWED_EMAIL)
+    respx_mock.post(google_oidc.GOOGLE_TOKEN_URL).respond(json={"id_token": google_id_token(OWNER)})
+    monkeypatch.delenv(config.ALLOWED_EMAIL)
 
     response = await sign_in(client)
 
-    assert_unconfigured(response, oauth.ALLOWED_EMAIL)
+    assert_unconfigured(response, config.ALLOWED_EMAIL)
 
 
 async def test_refresh_reports_missing_allowed_email_without_naming_it(
     oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     refresh_token = oauth.create_refresh_token("g-123", OWNER, "client-1")
-    monkeypatch.delenv(oauth.ALLOWED_EMAIL)
+    monkeypatch.delenv(config.ALLOWED_EMAIL)
 
     response = await client.post(
         "/oauth/token", data={"grant_type": "refresh_token", "refresh_token": refresh_token}
     )
 
-    assert_unconfigured(response, oauth.ALLOWED_EMAIL)
+    assert_unconfigured(response, config.ALLOWED_EMAIL)
 
 
 async def test_non_https_public_base_url_is_not_configured(
     oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     token = oauth.create_access_token("g-123", OWNER)
-    monkeypatch.setenv(oauth.PUBLIC_BASE_URL, "http://dibs.example")
+    monkeypatch.setenv(config.PUBLIC_BASE_URL, "http://dibs.example")
 
     metadata = await client.get("/.well-known/oauth-authorization-server")
     mcp_call = await client.post("/mcp", headers={"Authorization": f"Bearer {token}"})
 
-    assert_unconfigured(metadata, oauth.PUBLIC_BASE_URL)
+    assert_unconfigured(metadata, config.PUBLIC_BASE_URL)
     assert mcp_call.status_code == 401
 
 
 async def test_short_secret_key_signs_nothing(
     oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv(oauth.SECRET_KEY, "s" * 31)
+    monkeypatch.setenv(config.SECRET_KEY, "s" * 31)
 
     response = await client.post("/oauth/register", json={"redirect_uris": [CLIENT_REDIRECT]})
 
-    assert_unconfigured(response, oauth.SECRET_KEY)
+    assert_unconfigured(response, config.SECRET_KEY)
     assert "client_id" not in response.json()
 
 
 async def test_secret_key_of_exactly_32_bytes_is_accepted(
     oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv(oauth.SECRET_KEY, "s" * 32)
+    monkeypatch.setenv(config.SECRET_KEY, "s" * 32)
 
     assert await register(client)
 
@@ -834,23 +864,23 @@ async def test_secret_key_of_exactly_32_bytes_is_accepted(
 async def test_hostless_public_base_url_is_not_configured(
     oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, base_url: str
 ) -> None:
-    monkeypatch.setenv(oauth.PUBLIC_BASE_URL, base_url)
+    monkeypatch.setenv(config.PUBLIC_BASE_URL, base_url)
 
     response = await client.get("/.well-known/oauth-authorization-server")
 
-    assert_unconfigured(response, oauth.PUBLIC_BASE_URL)
+    assert_unconfigured(response, config.PUBLIC_BASE_URL)
 
 
 @pytest.mark.parametrize(
     ("variable", "value"),
     [
-        (oauth.SECRET_KEY, None),
-        (oauth.SECRET_KEY, "s" * 31),
-        (oauth.GOOGLE_CLIENT_SECRET, None),
-        (oauth.PUBLIC_BASE_URL, None),
-        (oauth.PUBLIC_BASE_URL, "http://dibs.example"),
-        (oauth.PUBLIC_BASE_URL, "https:"),
-        (oauth.TOKENS_NOT_BEFORE, "yesterday"),
+        (config.SECRET_KEY, None),
+        (config.SECRET_KEY, "s" * 31),
+        (config.GOOGLE_CLIENT_SECRET, None),
+        (config.PUBLIC_BASE_URL, None),
+        (config.PUBLIC_BASE_URL, "http://dibs.example"),
+        (config.PUBLIC_BASE_URL, "https:"),
+        (config.TOKENS_NOT_BEFORE, "yesterday"),
     ],
 )
 def test_main_refuses_to_start_misconfigured(
