@@ -9,9 +9,7 @@ search blocks automated clients.
 import asyncio
 import logging
 import os
-import re
 import time
-import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from urllib.parse import quote, quote_plus
 
@@ -19,7 +17,16 @@ import httpx
 import idna
 from pydantic import BaseModel, ValidationError
 
-from dibs.models import CheckResult, CheckStatus, DomainResult, DomainStatus, Evidence, NameReport
+from dibs.models import (
+    CheckResult,
+    CheckStatus,
+    Company,
+    DomainResult,
+    DomainStatus,
+    Evidence,
+    NameReport,
+)
+from dibs.names import domain_label, match_company, name_words
 
 CompanyCheck = Callable[[str], Awaitable[CheckResult]]
 DomainCheck = Callable[[str], Awaitable[list[DomainResult]]]
@@ -39,112 +46,9 @@ _MAX_CONCURRENT_CHECKS = 4
 logger = logging.getLogger(__name__)
 
 
-class _Company(BaseModel):
-    title: str
-    company_number: str
-    company_status: str = "unknown"
-
-
 class _CompanySearch(BaseModel):
-    items: list[_Company] = []
+    items: list[Company] = []
     total_results: int | None = None
-
-
-# Schedule 3 para 4 to SI 2015/17: symbols that count as the same as these words.
-_SYMBOL_WORDS = {
-    "&": "and",
-    "+": "plus",
-    "@": "at",
-    "£": "pound",
-    "€": "euro",
-    "$": "dollar",
-    "¥": "yen",
-    "%": "percent",
-}
-# Schedule 2 to SI 2015/17: company-type endings, disregarded at the end (Schedule 3 para 3).
-_COMPANY_TYPES = tuple(
-    tuple(ending.split())
-    for ending in (
-        "limited", "ltd", "cyfyngedig", "cyf", "unlimited", "anghyfyngedig",
-        "public limited company", "plc", "cwmni cyfyngedig cyhoeddus", "ccc",
-        "community interest company", "cic", "cwmni buddiant cymunedol", "cbc",
-        "community interest public limited company", "community interest plc",
-        "cwmni buddiant cymunedol cyhoeddus cyfyngedig", "cwmni buddiant cymunedol ccc",
-        "right to enfranchisement", "rte", "hawl i ryddfreiniad", "right to manage", "rtm",
-        "cwmni rtm cyfyngedig", "uk economic interest grouping", "ukeig",
-        "investment company with variable capital", "cwmni buddsoddi a chyfalaf newidiol",
-        "limited partnership", "partneriaeth cyfyngedig", "limited liability partnership",
-        "partneriaeth atebolrwydd cyfyngedig", "open ended investment company",
-        "cwmni buddsoddiad penagored", "charitable incorporated organisation",
-        "sefydliad elusennol corfforedig", "industrial and provident society",
-        "co operative society", "protected cell company", "pcc limited", "pcc ltd",
-        "cwmni unedau gwarchodedig", "cug cyfyngedig", "cug cyf", "community benefit society",
-        "lp", "pc", "llp", "pac", "cio", "sec",
-    )
-)  # fmt: skip
-# Schedule 3 para 5 to SI 2015/17: disregarded at the end, alone or in any combination.
-_ENDINGS = tuple(
-    tuple(ending.split())
-    for ending in (
-        "and co", "and company", "biz", "co", "co uk", "com", "company", "eu", "gb",
-        "great britain", "net", "ni", "northern ireland", "org", "org uk", "uk",
-        "united kingdom", "wales", "and cwmni", "ar cwmni", "cwmni", "cym", "cymru", "du", "pf",
-        "prydain fawr", "y deyrnas unedig",
-    )
-)  # fmt: skip
-# Schedule 3 para 4 to SI 2015/17: words that count as the same as these digits.
-_SAME_WORDS = {
-    "zero": "0", "o": "0", "one": "1", "two": "2", "to": "2", "too": "2", "three": "3",
-    "four": "4", "for": "4", "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
-}  # fmt: skip
-
-
-def _strip_ending(
-    words: tuple[str, ...], endings: tuple[tuple[str, ...], ...]
-) -> tuple[tuple[str, ...], bool]:
-    """The words without the longest of the endings they end with, and whether one was."""
-    for ending in sorted(endings, key=len, reverse=True):
-        if words[len(words) - len(ending) :] == ending:
-            return words[: len(words) - len(ending)], True
-    return words, False
-
-
-def _name_words(name: str) -> tuple[str, ...]:
-    """The words Companies House compares, following its "same as" rules (Schedule 3 to
-    SI 2015/17): case, accents, punctuation, a company-type ending, endings such as "& Co", "UK"
-    and ".com", and a leading "The" or "www" are ignored, and "&" reads as "and".
-
-    Approximations: accent folding stands in for the paragraph 2 character table, symbols are
-    read as words even when not separated by spaces, and a leading "@" is not dropped.
-    """
-    text = unicodedata.normalize("NFD", name).casefold()
-    text = "".join(c for c in text if not unicodedata.combining(c))
-    for symbol, word in _SYMBOL_WORDS.items():
-        text = text.replace(symbol, f" {word} ")
-    text = re.sub(r"['’]", "", text)
-    text = re.sub(r"\bper\s+cent(?:um)?\b|\bpercentum\b", "percent", text)
-    words, _ = _strip_ending(tuple(re.findall(r"[^\W_]+", text)), _COMPANY_TYPES)
-    stripped = True
-    while stripped and words:
-        words, stripped = _strip_ending(words, _ENDINGS)
-    while words[:1] in (("the",), ("www",)):
-        words = words[1:]
-    return words
-
-
-def _comparable(words: tuple[str, ...]) -> tuple[str, ...]:
-    return tuple(_SAME_WORDS.get(word, word) for word in words)
-
-
-def _same_as_key(words: tuple[str, ...]) -> str:
-    """Schedule 3 paras 7, 8 and 10: a trailing "s", anything past 60 characters and spaces
-    are ignored. Applied to the whole name, so a plural mid-name still counts for near matches."""
-    return " ".join(_comparable(words)).removesuffix("s")[:60].replace(" ", "")
-
-
-def _contains_words(longer: tuple[str, ...], shorter: tuple[str, ...]) -> bool:
-    n = len(shorter)
-    return any(longer[i : i + n] == shorter for i in range(len(longer) - n + 1))
 
 
 def _manual_company_check(name: str, why: str) -> CheckResult:
@@ -156,7 +60,7 @@ def _manual_company_check(name: str, why: str) -> CheckResult:
     )
 
 
-def _company_finding(status: CheckStatus, company: _Company) -> CheckResult:
+def _company_finding(status: CheckStatus, company: Company) -> CheckResult:
     return CheckResult(
         status=status,
         evidence=Evidence(
@@ -171,9 +75,9 @@ _SEARCH_PAGE_SIZE = 100
 _MAX_SEARCH_RESULTS = 400
 
 
-async def _search_companies(client: httpx.AsyncClient, query: str) -> tuple[list[_Company], int]:
+async def _search_companies(client: httpx.AsyncClient, query: str) -> tuple[list[Company], int]:
     """Pages through the search; returns the companies read and how many the search found."""
-    companies: list[_Company] = []
+    companies: list[Company] = []
     total: int | None = None
     while True:
         response = await client.get(
@@ -199,7 +103,7 @@ async def companies_house_check(name: str) -> CheckResult:
         return _manual_company_check(
             name, "Companies House not searched: the server has no API key for it"
         )
-    candidate = _name_words(name)
+    candidate = name_words(name)
     if not candidate:
         return _manual_company_check(name, "Nothing left to compare once endings are ignored")
     async with httpx.AsyncClient(auth=httpx.BasicAuth(api_key, "")) as client:
@@ -213,20 +117,8 @@ async def companies_house_check(name: str) -> CheckResult:
                 name, f"Companies House search failed ({type(e).__name__})"
             )
 
-    live = [
-        (company, words)
-        for company in companies
-        if company.company_status != "dissolved" and (words := _name_words(company.title))
-    ]
-    key = _same_as_key(candidate)
-    for company, words in live:
-        if _same_as_key(words) == key:
-            return _company_finding(CheckStatus.CONFLICT, company)
-    near = _comparable(candidate)
-    for company, words in live:
-        words = _comparable(words)
-        if _contains_words(words, near) or _contains_words(near, words):
-            return _company_finding(CheckStatus.POSSIBLE_CONFLICT, company)
+    if match := match_company(candidate, companies):
+        return _company_finding(*match)
     if len(companies) < total:
         return _manual_company_check(
             name,
@@ -308,8 +200,7 @@ async def _lookup_domain(
 async def rdap_domain_check(
     name: str, endings: Sequence[str] = DEFAULT_DOMAIN_ENDINGS
 ) -> list[DomainResult]:
-    label = re.sub(r"[\W_]", "", unicodedata.normalize("NFC", name).lower())
-    domains = [label + ending for ending in endings]
+    domains = [domain_label(name) + ending for ending in endings]
     # Redirects are not followed: a 404 only means "available" when it comes straight from the
     # server the IANA bootstrap names, and the name must not be sent anywhere else.
     async with httpx.AsyncClient() as client:

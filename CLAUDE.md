@@ -29,6 +29,7 @@ src/dibs/
   server.py   FastMCP instance and entry point (tools registered here)
   models.py   Name-report / verdict models
   checks.py   Batch check pipeline with pluggable checks
+  names.py    Companies House "same as"/near-match rules and the domain label (pure)
   app.py      HTTP app: /health and the bearer-token gate on /mcp
   oauth.py    OAuth 2.1 endpoints with Google sign-in for one account
 tests/        pytest suite
