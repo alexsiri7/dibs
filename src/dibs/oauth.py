@@ -223,9 +223,16 @@ def _unknown_resource(params: Mapping[str, Any], base: str) -> bool:
 
 
 def _allowed_redirect_uri(uri: Any) -> bool:
-    return isinstance(uri, str) and uri.startswith(
-        ("https://", "http://localhost", "http://127.0.0.1")
-    )
+    """Any https:// URI, or plain http:// only to this machine's loopback host."""
+    if not isinstance(uri, str):
+        return False
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return False
+    if parts.scheme == "https":
+        return True
+    return parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1")
 
 
 def _registered_redirect_uris(client_id: str) -> list[str]:
