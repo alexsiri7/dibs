@@ -50,6 +50,6 @@ async def exchange_google_code(code: str, redirect_uri: str) -> dict[str, str] |
         logger.warning("Google id_token lacks sub or email")
         return None
     if claims.get("email_verified") is not True or not _email_allowed(email):
-        logger.warning("Refused sign-in for %s", email)
+        logger.warning("Refused sign-in for an account at %s", str(email).rpartition("@")[2])
         return None
     return {"sub": str(sub), "email": str(email)}
