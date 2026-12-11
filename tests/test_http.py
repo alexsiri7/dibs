@@ -211,6 +211,28 @@ async def test_valid_token_reaches_mcp(oauth_env: None) -> None:
     assert calls == ["/mcp"]
 
 
+async def test_mcp_matches_the_public_host_case_insensitively(
+    oauth_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = []
+
+    async def stub(scope, receive, send) -> None:
+        calls.append(scope["path"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    monkeypatch.setenv(oauth.PUBLIC_BASE_URL, "https://Dibs.Example")
+    transport = httpx.ASGITransport(app=app.require_auth(stub))
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as c:
+        token = oauth.create_access_token("g-123", OWNER)
+        response = await c.post(
+            "/mcp", headers={"Authorization": f"Bearer {token}", "Host": "dibs.EXAMPLE"}
+        )
+
+    assert response.status_code == 200
+    assert calls == ["/mcp"]
+
+
 @pytest.mark.parametrize("scope_type", ["http", "websocket"])
 @pytest.mark.parametrize("host", [b"attacker.example", b"localhost:8000", None])
 async def test_mcp_refuses_other_hosts_even_with_a_valid_token(
