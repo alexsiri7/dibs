@@ -29,7 +29,9 @@ CHECK_NAMES_DESCRIPTION = (
     "When a name is taken at Companies House, its report also lists `variants`: the name with "
     f"each of `suffixes` appended (default {', '.join(checks.DEFAULT_SUFFIXES)}), each with its "
     "own verdict. "
-    "Read-only: never registers, buys or reserves anything."
+    "Read-only: never registers, buys or reserves anything. "
+    "Checking a name discloses it, and each variant, to Companies House and to the RDAP "
+    "server of each domain ending tried."
 )
 
 
