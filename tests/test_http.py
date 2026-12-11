@@ -28,6 +28,7 @@ def oauth_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(oauth.GOOGLE_CLIENT_ID, "google-client")
     monkeypatch.setenv(oauth.GOOGLE_CLIENT_SECRET, "google-secret")
     monkeypatch.setenv(oauth.PUBLIC_BASE_URL, BASE)
+    monkeypatch.delenv(oauth.ALLOWED_GOOGLE_SUB, raising=False)
 
 
 @pytest.fixture
@@ -195,11 +196,12 @@ async def test_discovery_metadata(oauth_env: None, client: httpx.AsyncClient) ->
     assert server["code_challenge_methods_supported"] == ["S256"]
 
 
+@pytest.mark.parametrize("iss", ["https://accounts.google.com", "accounts.google.com"])
 async def test_sign_in_flow_for_allowed_account(
-    oauth_env: None, client: httpx.AsyncClient, respx_mock: respx.MockRouter
+    oauth_env: None, client: httpx.AsyncClient, respx_mock: respx.MockRouter, iss: str
 ) -> None:
     respx_mock.post(oauth.GOOGLE_TOKEN_URL).respond(
-        json={"id_token": google_id_token("Owner@Example.com")}
+        json={"id_token": google_id_token("Owner@Example.com", iss=iss)}
     )
 
     code = issued_code(await sign_in(client))
