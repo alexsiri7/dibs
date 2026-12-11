@@ -7,10 +7,10 @@ from urllib.parse import urlsplit
 
 import uvicorn
 from starlette import status
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 from uvicorn.config import LOGGING_CONFIG
 
@@ -18,6 +18,12 @@ from dibs import oauth
 from dibs.server import mcp
 
 PUBLIC_PREFIXES = ("/.well-known/", "/oauth/")
+# TLS terminates at the platform's proxy, which adds none of these.
+SECURITY_HEADERS = {
+    "strict-transport-security": "max-age=31536000",
+    "referrer-policy": "no-referrer",
+    "x-content-type-options": "nosniff",
+}
 
 
 @mcp.custom_route("/health", methods=["GET"])
@@ -77,8 +83,24 @@ def require_auth(app: ASGIApp) -> ASGIApp:
     return gate
 
 
+def add_security_headers(app: ASGIApp) -> ASGIApp:
+    async def wrapped(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message).update(SECURITY_HEADERS)
+            await send(message)
+
+        await app(scope, receive, send_with_headers)
+
+    return wrapped
+
+
 def build_app() -> ASGIApp:
-    return require_auth(mcp.streamable_http_app())
+    return add_security_headers(require_auth(mcp.streamable_http_app()))
 
 
 class PathOnlyAccessLog(logging.Filter):
