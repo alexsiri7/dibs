@@ -11,8 +11,8 @@ Implements the MCP Authorization spec
   - POST /oauth/token      → issues HS256 JWT access and refresh tokens
 
 Only the Google account named by ALLOWED_EMAIL (and, when set, ALLOWED_GOOGLE_SUB) gets a
-token; with ALLOWED_EMAIL unset nobody does. Client IDs and refresh tokens are signed JWTs so
-they survive a redeploy; pending logins and authorization codes live in memory for a few minutes.
+token; with ALLOWED_EMAIL unset nobody does. Client IDs, refresh tokens and sign-in state are
+signed JWTs so they survive a redeploy; only authorization codes live in memory for a few minutes.
 Access tokens last an hour; refresh tokens renew a sign-in for at most SESSION_MAX_AGE, and
 TOKENS_NOT_BEFORE revokes every access and refresh token issued before it.
 """
@@ -41,11 +41,10 @@ from dibs.google_oidc import (
 )
 from dibs.oauth_store import (
     MAX_PENDING,  # noqa: F401 (re-exported as oauth.MAX_PENDING)
-    PENDING_TTL,  # noqa: F401 (re-exported as oauth.PENDING_TTL)
+    PENDING_TTL,
     OAuthUnavailableError,
     StoreFullError,  # noqa: F401 (re-exported as oauth.StoreFullError)
     _auth_codes,
-    _pending_logins,
     _purge_expired,  # noqa: F401 (re-exported as oauth._purge_expired)
     _store,
     _take,
@@ -373,23 +372,25 @@ async def authorize(request: Request) -> Response:
     if _unknown_resource(params, base):
         return _token_error("invalid_target", "Unknown resource")
 
-    flow_key = secrets.token_urlsafe(32)
-    _store(
-        _pending_logins,
-        flow_key,
+    # Signed rather than stored, so a flood of sign-ins has no server-side store to fill.
+    login_state = jwt.encode(
         {
+            "typ": "login",
             "client_state": params.get("state"),
             "redirect_uri": redirect_uri,
             "code_challenge": code_challenge,
             "client_id": client_id,
+            "exp": int(time.time()) + PENDING_TTL,
         },
+        _secret_key(),
+        algorithm="HS256",
     )
     google_params = {
         "client_id": google_client_id,
         "redirect_uri": _callback_url(base),
         "response_type": "code",
         "scope": "openid email",
-        "state": flow_key,
+        "state": login_state,
         "prompt": "select_account",
     }
     return RedirectResponse(f"{GOOGLE_AUTHORIZE_URL}?{urlencode(google_params)}", status_code=302)
@@ -405,7 +406,7 @@ async def callback(request: Request) -> Response:
     code, state = params.get("code"), params.get("state")
     if not code or not state:
         return _bad_request("code and state are required")
-    login = _take(_pending_logins, state)
+    login = _signed_claims(state, "login")
     if login is None:
         return _bad_request("Invalid or expired login")
 

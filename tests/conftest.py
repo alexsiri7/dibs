@@ -25,11 +25,9 @@ def no_companies_house_key(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def empty_oauth_stores() -> Iterator[None]:
-    """Pending logins and authorization codes live in module globals; no test inherits another's."""
-    oauth_store._pending_logins.clear()
+    """Authorization codes live in a module global; no test inherits another's."""
     oauth_store._auth_codes.clear()
     yield
-    oauth_store._pending_logins.clear()
     oauth_store._auth_codes.clear()
 
 
