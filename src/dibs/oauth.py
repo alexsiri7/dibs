@@ -13,6 +13,8 @@ Implements the MCP Authorization spec
 Only the Google account named by ALLOWED_EMAIL (and, when set, ALLOWED_GOOGLE_SUB) gets a
 token; with ALLOWED_EMAIL unset nobody does. Client IDs and refresh tokens are signed JWTs so
 they survive a redeploy; pending logins and authorization codes live in memory for a few minutes.
+Access tokens last an hour; refresh tokens renew a sign-in for at most SESSION_MAX_AGE, and
+TOKENS_NOT_BEFORE revokes every access and refresh token issued before it.
 """
 
 import base64
@@ -56,9 +58,11 @@ SECRET_KEY = "SECRET_KEY"
 ALLOWED_EMAIL = "ALLOWED_EMAIL"
 ALLOWED_GOOGLE_SUB = "ALLOWED_GOOGLE_SUB"
 PUBLIC_BASE_URL = "PUBLIC_BASE_URL"
+TOKENS_NOT_BEFORE = "TOKENS_NOT_BEFORE"
 
-ACCESS_TOKEN_TTL = 60 * 60 * 24 * 7
+ACCESS_TOKEN_TTL = 60 * 60
 REFRESH_TOKEN_TTL = 60 * 60 * 24 * 30
+SESSION_MAX_AGE = 60 * 60 * 24 * 90
 
 SCOPE = "mcp"
 
@@ -87,10 +91,23 @@ def _base_url() -> str:
     return base.rstrip("/")
 
 
+def _tokens_not_before() -> int:
+    value = os.environ.get(TOKENS_NOT_BEFORE)
+    if not value:
+        return 0
+    try:
+        return int(value)
+    except ValueError:
+        raise NotConfiguredError(f"{TOKENS_NOT_BEFORE} is not a Unix timestamp") from None
+
+
 def config_problems() -> list[str]:
     """What the HTTP server's configuration is missing, or has wrong."""
     required = [SECRET_KEY, ALLOWED_EMAIL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET]
-    checks = [functools.partial(_env, name) for name in required] + [_base_url]
+    checks = [functools.partial(_env, name) for name in required] + [
+        _base_url,
+        _tokens_not_before,
+    ]
     problems = []
     for check in checks:
         try:
@@ -134,7 +151,7 @@ def _account_allowed(sub: str, email: str) -> bool:
     return not allowed_sub or sub == allowed_sub
 
 
-def _create_token(sub: str, email: str, typ: str, ttl: int, **extra: str) -> str:
+def _create_token(sub: str, email: str, typ: str, ttl: int, **extra: Any) -> str:
     base = _base_url()
     now = int(time.time())
     claims = {
@@ -154,8 +171,16 @@ def create_access_token(sub: str, email: str) -> str:
     return _create_token(sub, email, "access", ACCESS_TOKEN_TTL)
 
 
-def create_refresh_token(sub: str, email: str, client_id: str) -> str:
-    return _create_token(sub, email, "refresh", REFRESH_TOKEN_TTL, client_id=client_id)
+def create_refresh_token(sub: str, email: str, client_id: str, auth_time: int | None = None) -> str:
+    """``auth_time`` is when the session's Google sign-in happened; None means now."""
+    return _create_token(
+        sub,
+        email,
+        "refresh",
+        REFRESH_TOKEN_TTL,
+        client_id=client_id,
+        auth_time=int(time.time()) if auth_time is None else auth_time,
+    )
 
 
 def _signed_claims(
@@ -177,6 +202,8 @@ def _user_claims(token: str, typ: str) -> dict[str, Any] | None:
         str(claims.get("sub", "")), str(claims.get("email", ""))
     ):
         return None
+    if claims.get("iat", 0) < _tokens_not_before():
+        return None
     return claims
 
 
@@ -193,13 +220,15 @@ def _pkce_s256(verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
-def _token_response(sub: str, email: str, client_id: str) -> JSONResponse:
+def _token_response(
+    sub: str, email: str, client_id: str, auth_time: int | None = None
+) -> JSONResponse:
     return JSONResponse(
         {
             "access_token": create_access_token(sub, email),
             "token_type": "bearer",
             "expires_in": ACCESS_TOKEN_TTL,
-            "refresh_token": create_refresh_token(sub, email, client_id),
+            "refresh_token": create_refresh_token(sub, email, client_id, auth_time),
             "scope": SCOPE,
         },
         headers={"Cache-Control": "no-store"},
@@ -416,7 +445,10 @@ async def token(request: Request) -> Response:
             return _token_error("invalid_grant", "Invalid or expired refresh_token")
         if str(form.get("client_id", "")) != claims.get("client_id"):
             return _token_error("invalid_grant", "client_id mismatch")
-        return _token_response(claims["sub"], claims["email"], claims["client_id"])
+        auth_time = claims.get("auth_time")
+        if not isinstance(auth_time, int) or time.time() - auth_time >= SESSION_MAX_AGE:
+            return _token_error("invalid_grant", "Session expired; sign in again")
+        return _token_response(claims["sub"], claims["email"], claims["client_id"], auth_time)
 
     if grant_type != "authorization_code":
         return _token_error("unsupported_grant_type", f"Unsupported grant_type: {grant_type}")
