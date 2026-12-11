@@ -48,10 +48,8 @@ async def test_three_candidates_reported_in_order(respx_mock: respx.MockRouter) 
     reports = await check_names(["Messier", "Onoma", "Dibs"])
 
     assert [r.name for r in reports] == ["Messier", "Onoma", "Dibs"]
-    for r in reports:
-        assert r.companies_house
-        assert r.domains
-        assert r.trademark
+    assert [r.domains[0].domain for r in reports] == ["messier.com", "onoma.com", "dibs.com"]
+    assert all(r.verdict is Verdict.CHECK_MANUALLY for r in reports)
 
 
 async def test_unchecked_names_need_a_manual_check_with_links(respx_mock: respx.MockRouter) -> None:
