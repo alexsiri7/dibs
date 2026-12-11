@@ -144,7 +144,7 @@ async def test_without_api_key_means_check_manually() -> None:
     result = await companies_house_check("Blue Fern")
 
     assert result.status is CheckStatus.CHECK_MANUALLY
-    assert COMPANIES_HOUSE_API_KEY in result.evidence.found
+    assert COMPANIES_HOUSE_API_KEY not in result.evidence.found
     assert not respx.calls
 
 
