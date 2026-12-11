@@ -81,8 +81,9 @@ def _env(name: str) -> str:
 
 def _base_url() -> str:
     base = _env(PUBLIC_BASE_URL)
-    if urlsplit(base).scheme != "https":
-        raise NotConfiguredError(f"{PUBLIC_BASE_URL} is not an https:// URL")
+    parts = urlsplit(base)
+    if parts.scheme != "https" or not parts.hostname:
+        raise NotConfiguredError(f"{PUBLIC_BASE_URL} is not an https:// URL with a host")
     return base.rstrip("/")
 
 

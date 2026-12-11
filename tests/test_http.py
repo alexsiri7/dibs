@@ -680,6 +680,17 @@ async def test_non_https_public_base_url_is_not_configured(
     assert mcp_call.status_code == 401
 
 
+@pytest.mark.parametrize("base_url", ["https:", "https:///dibs"])
+async def test_hostless_public_base_url_is_not_configured(
+    oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, base_url: str
+) -> None:
+    monkeypatch.setenv(oauth.PUBLIC_BASE_URL, base_url)
+
+    response = await client.get("/.well-known/oauth-authorization-server")
+
+    assert_unconfigured(response, oauth.PUBLIC_BASE_URL)
+
+
 @pytest.mark.parametrize(
     ("variable", "value"),
     [
@@ -687,6 +698,7 @@ async def test_non_https_public_base_url_is_not_configured(
         (oauth.GOOGLE_CLIENT_SECRET, None),
         (oauth.PUBLIC_BASE_URL, None),
         (oauth.PUBLIC_BASE_URL, "http://dibs.example"),
+        (oauth.PUBLIC_BASE_URL, "https:"),
     ],
 )
 def test_main_refuses_to_start_misconfigured(
