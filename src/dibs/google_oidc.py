@@ -9,6 +9,7 @@ GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_CLIENT_ID = "GOOGLE_CLIENT_ID"
 GOOGLE_CLIENT_SECRET = "GOOGLE_CLIENT_SECRET"
+GOOGLE_ISSUERS = ("https://accounts.google.com", "accounts.google.com")
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +17,7 @@ logger = logging.getLogger(__name__)
 async def exchange_google_code(code: str, redirect_uri: str) -> dict[str, str] | None:
     """Exchange a Google auth code; return ``{"sub", "email"}`` only for the allowed account."""
     # Imported here, not at module level, to avoid a circular import with dibs.oauth.
-    from dibs.oauth import _email_allowed, _env
+    from dibs.oauth import _account_allowed, _env
 
     data = {
         "code": code,
@@ -41,15 +42,20 @@ async def exchange_google_code(code: str, redirect_uri: str) -> dict[str, str] |
     try:
         # Unverified is safe only because this came straight from Google's token endpoint over
         # TLS (OIDC Core §3.1.3.7). Never accept an id_token from the client.
-        claims = jwt.decode(id_token, options={"verify_signature": False})
+        claims = jwt.decode(
+            id_token,
+            options={"verify_signature": False, "verify_aud": True, "verify_iss": True},
+            audience=data["client_id"],
+            issuer=GOOGLE_ISSUERS,
+        )
     except jwt.PyJWTError:
-        logger.warning("Google id_token could not be decoded")
+        logger.warning("Google id_token could not be decoded or was not issued for this client")
         return None
     sub, email = claims.get("sub"), claims.get("email")
     if not sub or not email:
         logger.warning("Google id_token lacks sub or email")
         return None
-    if claims.get("email_verified") is not True or not _email_allowed(email):
+    if claims.get("email_verified") is not True or not _account_allowed(str(sub), str(email)):
         logger.warning("Refused sign-in for an account at %s", str(email).rpartition("@")[2])
         return None
     return {"sub": str(sub), "email": str(email)}

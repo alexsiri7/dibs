@@ -37,9 +37,15 @@ async def client():
         yield c
 
 
-def google_id_token(email: str, verified: bool = True) -> str:
+def google_id_token(
+    email: str,
+    verified: bool = True,
+    sub: str = "g-123",
+    aud: str = "google-client",
+    iss: str = "https://accounts.google.com",
+) -> str:
     return jwt.encode(
-        {"sub": "g-123", "email": email, "email_verified": verified},
+        {"sub": sub, "email": email, "email_verified": verified, "aud": aud, "iss": iss},
         "google" * 8,
         algorithm="HS256",
     )
@@ -219,6 +225,9 @@ async def test_sign_in_flow_for_allowed_account(
     [
         pytest.param(google_id_token("someone@else.com"), id="other-account"),
         pytest.param(google_id_token(OWNER, verified=False), id="unverified-email"),
+        pytest.param(google_id_token(OWNER, sub="g-999"), id="other-sub"),
+        pytest.param(google_id_token(OWNER, aud="other-client"), id="other-audience"),
+        pytest.param(google_id_token(OWNER, iss="https://evil.example"), id="other-issuer"),
     ],
 )
 async def test_other_google_accounts_are_refused(
@@ -226,8 +235,10 @@ async def test_other_google_accounts_are_refused(
     client: httpx.AsyncClient,
     respx_mock: respx.MockRouter,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
     id_token: str,
 ) -> None:
+    monkeypatch.setenv(oauth.ALLOWED_GOOGLE_SUB, "g-123")
     respx_mock.post(oauth.GOOGLE_TOKEN_URL).respond(json={"id_token": id_token})
 
     with caplog.at_level(logging.DEBUG):
@@ -239,6 +250,15 @@ async def test_other_google_accounts_are_refused(
     assert oauth._pending_logins == {}
     refused_email = jwt.decode(id_token, options={"verify_signature": False})["email"]
     assert refused_email not in caplog.text
+
+
+def test_access_tokens_for_another_google_sub_are_refused(
+    oauth_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(oauth.ALLOWED_GOOGLE_SUB, "g-123")
+
+    assert oauth.verify_access_token(oauth.create_access_token("g-123", OWNER))
+    assert oauth.verify_access_token(oauth.create_access_token("g-999", OWNER)) is None
 
 
 async def test_token_rejects_wrong_pkce_verifier(

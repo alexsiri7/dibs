@@ -42,6 +42,7 @@ The HTTP server (`dibs-http`) also needs these; `.env.example` lists them all.
 
 - `SECRET_KEY` — signs the OAuth tokens and client IDs. Rotating it signs everyone out and makes Claude.ai register again; tokens can't be revoked one by one.
 - `ALLOWED_EMAIL` — the one Google account allowed to sign in. If it's unset, nobody can.
+- `ALLOWED_GOOGLE_SUB` (optional) — that account's Google `sub` (its stable account ID). When set, sign-in and existing tokens also need it to match, so whoever later holds the mailbox of a reassigned Workspace or custom-domain address can't get in.
 - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` — a Google OAuth web client whose redirect URI is `<PUBLIC_BASE_URL>/oauth/callback`.
 - `PUBLIC_BASE_URL` — the server's public URL, e.g. `https://dibs.interstellarai.net`.
 
