@@ -1,5 +1,7 @@
 import base64
 import hashlib
+import io
+import logging.config
 import time
 from urllib.parse import parse_qs, urlparse
 
@@ -7,6 +9,7 @@ import httpx
 import jwt
 import pytest
 import respx
+from uvicorn.logging import AccessFormatter
 
 from dibs import app, oauth
 from dibs.server import mcp
@@ -348,3 +351,33 @@ async def test_mcp_answers_on_the_public_host(oauth_env: None) -> None:
 
     assert response.status_code == 200
     assert response.json()["result"]["serverInfo"]["name"] == "dibs"
+
+
+def test_access_log_omits_oauth_query_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    run_kwargs = {}
+    monkeypatch.setattr(app.uvicorn, "run", lambda _app, **kwargs: run_kwargs.update(kwargs))
+    app.main()
+    logging.config.dictConfig(run_kwargs["log_config"])
+
+    access = logging.getLogger("uvicorn.access")
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(AccessFormatter('"%(request_line)s" %(status_code)s', use_colors=False))
+    access.addHandler(handler)
+    try:
+        # Uvicorn's own access-log call (uvicorn/protocols/http/h11_impl.py).
+        access.info(
+            '%s - "%s %s HTTP/%s" %d',
+            "203.0.113.9:4321",
+            "GET",
+            "/oauth/callback?code=google-code-123&state=signed-state-456",
+            "1.1",
+            302,
+        )
+    finally:
+        access.removeHandler(handler)
+
+    line = stream.getvalue()
+    assert "/oauth/callback" in line
+    assert "google-code-123" not in line
+    assert "signed-state-456" not in line
