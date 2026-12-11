@@ -5,9 +5,11 @@ import logging
 import os
 
 import uvicorn
+from starlette import status
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.websockets import WebSocketClose
 from uvicorn.config import LOGGING_CONFIG
 
 from dibs import oauth
@@ -48,12 +50,15 @@ def require_auth(app: ASGIApp) -> ASGIApp:
 
     async def gate(scope: Scope, receive: Receive, send: Send) -> None:
         # Lifespan must reach the app so the MCP session manager starts.
-        if scope["type"] != "http" or _is_public(scope["path"]):
+        if scope["type"] == "lifespan" or _is_public(scope["path"]):
             await app(scope, receive, send)
             return
         token = _bearer_token(scope)
         if token and oauth.verify_access_token(token):
             await app(scope, receive, send)
+            return
+        if scope["type"] == "websocket":
+            await WebSocketClose(code=status.WS_1008_POLICY_VIOLATION)(scope, receive, send)
             return
         response = JSONResponse(
             {"error": "unauthorized"}, status_code=401, headers={"www-authenticate": _challenge()}

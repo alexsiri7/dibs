@@ -211,6 +211,48 @@ async def test_valid_token_reaches_mcp(oauth_env: None) -> None:
     assert calls == ["/mcp"]
 
 
+async def test_websocket_without_valid_token_is_closed_before_the_app(oauth_env: None) -> None:
+    calls = []
+    sent = []
+
+    async def stub(scope, receive, send) -> None:
+        calls.append(scope["type"])
+
+    async def receive():
+        return {"type": "websocket.connect"}
+
+    async def send(message) -> None:
+        sent.append(message)
+
+    gate = app.require_auth(stub)
+    for headers in ([], [(b"authorization", b"Bearer garbage")]):
+        await gate({"type": "websocket", "path": "/mcp", "headers": headers}, receive, send)
+
+    assert calls == []
+    assert [m["type"] for m in sent] == ["websocket.close", "websocket.close"]
+
+
+async def test_lifespan_and_authorized_websocket_reach_the_app(oauth_env: None) -> None:
+    calls = []
+
+    async def stub(scope, receive, send) -> None:
+        calls.append(scope["type"])
+
+    async def unused(*_args) -> None:
+        raise AssertionError("the gate should not talk to the client")
+
+    token = oauth.create_access_token("g-123", OWNER).encode()
+    gate = app.require_auth(stub)
+    await gate({"type": "lifespan"}, unused, unused)
+    await gate(
+        {"type": "websocket", "path": "/mcp", "headers": [(b"authorization", b"Bearer " + token)]},
+        unused,
+        unused,
+    )
+
+    assert calls == ["lifespan", "websocket"]
+
+
 async def test_discovery_metadata(oauth_env: None, client: httpx.AsyncClient) -> None:
     resource = (await client.get("/.well-known/oauth-protected-resource")).json()
     server = (await client.get("/.well-known/oauth-authorization-server")).json()
