@@ -1,11 +1,14 @@
 """The MCP server over Streamable HTTP, with `/mcp` behind OAuth bearer tokens."""
 
+import copy
+import logging
 import os
 
 import uvicorn
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
+from uvicorn.config import LOGGING_CONFIG
 
 from dibs import oauth
 from dibs.server import mcp
@@ -64,8 +67,29 @@ def build_app() -> ASGIApp:
     return require_auth(mcp.streamable_http_app())
 
 
+class PathOnlyAccessLog(logging.Filter):
+    """Drop the query string from uvicorn's access log: OAuth codes and state travel there."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        client, method, path, http_version, status = record.args
+        record.args = (client, method, path.partition("?")[0], http_version, status)
+        return True
+
+
+def log_config() -> dict:
+    config = copy.deepcopy(LOGGING_CONFIG)
+    config["filters"] = {"path_only": {"()": PathOnlyAccessLog}}
+    config["loggers"]["uvicorn.access"]["filters"] = ["path_only"]
+    return config
+
+
 def main() -> None:
-    uvicorn.run(build_app(), host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
+    uvicorn.run(
+        build_app(),
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", "8000")),
+        log_config=log_config(),
+    )
 
 
 if __name__ == "__main__":
