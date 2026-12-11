@@ -15,6 +15,10 @@ def fixed(result):
     return check
 
 
+def domain_requests(respx_mock: respx.MockRouter) -> list[str]:
+    return [str(c.request.url) for c in respx_mock.calls if "/domain/" in c.request.url.path]
+
+
 async def test_default_endings(respx_mock: respx.MockRouter) -> None:
     mock_rdap_bootstrap(respx_mock)
     respx_mock.get(url__regex=r"/domain/").respond(404)
@@ -23,7 +27,7 @@ async def test_default_endings(respx_mock: respx.MockRouter) -> None:
 
     assert [d.domain for d in results] == ["dibs.com", "dibs.co.uk", "dibs.ai", "dibs.io"]
     assert all(d.status is DomainStatus.AVAILABLE for d in results)
-    assert {str(c.request.url) for c in respx_mock.calls if "/domain/" in c.request.url.path} == {
+    assert set(domain_requests(respx_mock)) == {
         "https://rdap.verisign.com/com/v1/domain/dibs.com",
         "https://rdap.nominet.uk/uk/domain/dibs.co.uk",
         "https://rdap.nic.ai/domain/dibs.ai",
@@ -117,10 +121,6 @@ async def test_only_reads(respx_mock: respx.MockRouter) -> None:
     assert {c.request.method for c in respx_mock.calls} == {"GET"}
 
 
-def domain_requests(respx_mock: respx.MockRouter) -> list[str]:
-    return [str(c.request.url) for c in respx_mock.calls if "/domain/" in c.request.url.path]
-
-
 async def test_non_ascii_name_is_queried_as_punycode(respx_mock: respx.MockRouter) -> None:
     mock_rdap_bootstrap(respx_mock)
     respx_mock.get(url__regex=r"/domain/").respond(404)
@@ -132,6 +132,18 @@ async def test_non_ascii_name_is_queried_as_punycode(respx_mock: respx.MockRoute
     assert domain_requests(respx_mock) == [
         "https://rdap.verisign.com/com/v1/domain/xn--caf-dma.com"
     ]
+
+
+async def test_non_ascii_taken_domain_is_shown_as_typed(respx_mock: respx.MockRouter) -> None:
+    mock_rdap_bootstrap(respx_mock)
+    respx_mock.get(url__regex=r"/domain/").respond(200, json={})
+
+    [result] = await rdap_domain_check("Café", endings=(".com",))
+
+    assert result.domain == "café.com"
+    assert result.status is DomainStatus.TAKEN
+    assert "café.com" in result.evidence.found
+    assert result.evidence.link == "https://rdap.verisign.com/com/v1/domain/xn--caf-dma.com"
 
 
 async def test_punctuation_only_name_needs_manual_check(respx_mock: respx.MockRouter) -> None:
