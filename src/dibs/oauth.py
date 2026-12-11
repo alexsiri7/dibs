@@ -114,10 +114,11 @@ def _account_allowed(sub: str, email: str) -> bool:
     return not allowed_sub or sub == allowed_sub
 
 
-def _create_token(sub: str, email: str, typ: str, ttl: int) -> str:
+def _create_token(sub: str, email: str, typ: str, ttl: int, **extra: str) -> str:
     base = _base_url()
     now = int(time.time())
     claims = {
+        **extra,
         "iss": base,
         "aud": _resource_url(base),
         "sub": sub,
@@ -133,8 +134,8 @@ def create_access_token(sub: str, email: str) -> str:
     return _create_token(sub, email, "access", ACCESS_TOKEN_TTL)
 
 
-def create_refresh_token(sub: str, email: str) -> str:
-    return _create_token(sub, email, "refresh", REFRESH_TOKEN_TTL)
+def create_refresh_token(sub: str, email: str, client_id: str) -> str:
+    return _create_token(sub, email, "refresh", REFRESH_TOKEN_TTL, client_id=client_id)
 
 
 def _signed_claims(
@@ -172,13 +173,13 @@ def _pkce_s256(verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
-def _token_response(sub: str, email: str) -> JSONResponse:
+def _token_response(sub: str, email: str, client_id: str) -> JSONResponse:
     return JSONResponse(
         {
             "access_token": create_access_token(sub, email),
             "token_type": "bearer",
             "expires_in": ACCESS_TOKEN_TTL,
-            "refresh_token": create_refresh_token(sub, email),
+            "refresh_token": create_refresh_token(sub, email, client_id),
             "scope": SCOPE,
         },
         headers={"Cache-Control": "no-store"},
@@ -386,7 +387,9 @@ async def token(request: Request) -> Response:
         claims = _user_claims(str(form.get("refresh_token", "")), "refresh")
         if claims is None:
             return _token_error("invalid_grant", "Invalid or expired refresh_token")
-        return _token_response(claims["sub"], claims["email"])
+        if str(form.get("client_id", "")) != claims.get("client_id"):
+            return _token_error("invalid_grant", "client_id mismatch")
+        return _token_response(claims["sub"], claims["email"], claims["client_id"])
 
     if grant_type != "authorization_code":
         return _token_error("unsupported_grant_type", f"Unsupported grant_type: {grant_type}")
@@ -401,4 +404,4 @@ async def token(request: Request) -> Response:
     verifier = str(form.get("code_verifier", ""))
     if not verifier or _pkce_s256(verifier) != grant["code_challenge"]:
         return _token_error("invalid_grant", "PKCE verification failed")
-    return _token_response(grant["sub"], grant["email"])
+    return _token_response(grant["sub"], grant["email"], grant["client_id"])

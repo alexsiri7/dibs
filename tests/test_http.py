@@ -170,7 +170,9 @@ def without(token: str, *names: str) -> str:
         pytest.param(
             lambda: oauth.create_access_token("g-9", "someone@else.com"), False, id="other-email"
         ),
-        pytest.param(lambda: oauth.create_refresh_token("g-123", OWNER), False, id="refresh"),
+        pytest.param(
+            lambda: oauth.create_refresh_token("g-123", OWNER, "client-1"), False, id="refresh"
+        ),
         pytest.param(
             lambda: oauth.create_access_token("g-123", OWNER), True, id="allowed-email-unset"
         ),
@@ -243,7 +245,11 @@ async def test_sign_in_flow_for_allowed_account(
 
     refreshed = await client.post(
         "/oauth/token",
-        data={"grant_type": "refresh_token", "refresh_token": tokens.json()["refresh_token"]},
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": tokens.json()["refresh_token"],
+            "client_id": client_id,
+        },
     )
     assert refreshed.status_code == 200
     assert oauth.verify_access_token(refreshed.json()["access_token"])
@@ -333,6 +339,24 @@ async def test_token_rejects_missing_or_other_client_id(
     assert "access_token" not in response.json()
 
 
+@pytest.mark.parametrize("client_id", [None, "client-2"], ids=["missing", "other-client"])
+async def test_refresh_rejects_missing_or_other_client_id(
+    oauth_env: None, client: httpx.AsyncClient, client_id: str | None
+) -> None:
+    form = {
+        "grant_type": "refresh_token",
+        "refresh_token": oauth.create_refresh_token("g-123", OWNER, "client-1"),
+    }
+    if client_id is not None:
+        form["client_id"] = client_id
+
+    response = await client.post("/oauth/token", data=form)
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_grant"
+    assert "access_token" not in response.json()
+
+
 async def test_authorize_rejects_another_resource(
     oauth_env: None, client: httpx.AsyncClient
 ) -> None:
@@ -358,7 +382,7 @@ async def test_token_rejects_another_resource(oauth_env: None, client: httpx.Asy
         "/oauth/token",
         data={
             "grant_type": "refresh_token",
-            "refresh_token": oauth.create_refresh_token("g-123", OWNER),
+            "refresh_token": oauth.create_refresh_token("g-123", OWNER, "client-1"),
             "resource": "https://other.example/mcp",
         },
     )
@@ -459,7 +483,7 @@ async def test_callback_reports_missing_allowed_email(
 async def test_refresh_reports_missing_allowed_email(
     oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    refresh_token = oauth.create_refresh_token("g-123", OWNER)
+    refresh_token = oauth.create_refresh_token("g-123", OWNER, "client-1")
     monkeypatch.delenv(oauth.ALLOWED_EMAIL)
 
     response = await client.post(
