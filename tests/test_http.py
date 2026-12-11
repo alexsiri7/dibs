@@ -64,15 +64,12 @@ async def register(client: httpx.AsyncClient) -> str:
     return response.json()["client_id"]
 
 
-async def sign_in(
-    client: httpx.AsyncClient, client_id: str | None = None, **params: str
-) -> httpx.Response:
-    """Authorize (registering a client unless given one) and come back from Google."""
-    authorize = await client.get(
+async def authorize(client: httpx.AsyncClient, client_id: str, **params: str) -> httpx.Response:
+    response = await client.get(
         "/oauth/authorize",
         params={
             "response_type": "code",
-            "client_id": client_id or await register(client),
+            "client_id": client_id,
             "redirect_uri": CLIENT_REDIRECT,
             "state": "client-state",
             "code_challenge": challenge(VERIFIER),
@@ -80,9 +77,17 @@ async def sign_in(
             **params,
         },
     )
-    assert authorize.status_code == 302
-    assert_security_headers(authorize)
-    location = urlparse(authorize.headers["location"])
+    assert response.status_code == 302
+    return response
+
+
+async def sign_in(
+    client: httpx.AsyncClient, client_id: str | None = None, **params: str
+) -> httpx.Response:
+    """Authorize (registering a client unless given one) and come back from Google."""
+    authorize_response = await authorize(client, client_id or await register(client), **params)
+    assert_security_headers(authorize_response)
+    location = urlparse(authorize_response.headers["location"])
     assert location.netloc == "accounts.google.com"
     state = parse_qs(location.query)["state"][0]
     return await client.get("/oauth/callback", params={"code": "g", "state": state})
@@ -445,6 +450,7 @@ async def test_refresh_refuses_expired_or_unknown_sessions(
 async def test_tokens_issued_before_tokens_not_before_are_refused(
     oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    client_id = await register(client)
     access_token = oauth.create_access_token("g-123", OWNER)
     refresh_token = oauth.create_refresh_token("g-123", OWNER, "client-1")
 
@@ -453,6 +459,7 @@ async def test_tokens_issued_before_tokens_not_before_are_refused(
     refused = await refresh(client, refresh_token)
     assert refused.status_code == 400
     assert refused.json()["error"] == "invalid_grant"
+    await authorize(client, client_id)
 
     monkeypatch.setenv(oauth.TOKENS_NOT_BEFORE, str(int(time.time()) - 60))
     assert oauth.verify_access_token(access_token)
