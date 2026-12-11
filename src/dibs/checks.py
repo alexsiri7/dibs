@@ -46,7 +46,7 @@ _MAX_CONCURRENT_CHECKS = 4
 logger = logging.getLogger(__name__)
 
 
-class CompanySearch(BaseModel):
+class _CompanySearch(BaseModel):
     items: list[Company] = []
     total_results: int | None = None
 
@@ -85,7 +85,7 @@ async def _search_companies(client: httpx.AsyncClient, query: str) -> tuple[list
             params={"q": query, "items_per_page": _SEARCH_PAGE_SIZE, "start_index": len(companies)},
         )
         response.raise_for_status()
-        page = CompanySearch.model_validate_json(response.content)
+        page = _CompanySearch.model_validate_json(response.content)
         companies += page.items
         if page.total_results is not None:
             total = page.total_results
