@@ -773,6 +773,14 @@ async def test_short_secret_key_signs_nothing(
     assert "client_id" not in response.json()
 
 
+async def test_secret_key_of_exactly_32_bytes_is_accepted(
+    oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(oauth.SECRET_KEY, "s" * 32)
+
+    assert await register(client)
+
+
 @pytest.mark.parametrize("base_url", ["https:", "https:///dibs"])
 async def test_hostless_public_base_url_is_not_configured(
     oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, base_url: str
