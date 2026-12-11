@@ -554,6 +554,40 @@ async def test_register_grants_only_what_the_server_supports(
     assert "<script>" not in response.text
 
 
+@pytest.mark.parametrize(
+    "redirect_uri",
+    [CLIENT_REDIRECT, "http://localhost", "http://localhost:8080/cb", "http://127.0.0.1:33418/cb"],
+)
+async def test_register_accepts_https_and_loopback_redirects(
+    oauth_env: None, client: httpx.AsyncClient, redirect_uri: str
+) -> None:
+    response = await client.post("/oauth/register", json={"redirect_uris": [redirect_uri]})
+
+    assert response.status_code == 201
+
+
+@pytest.mark.parametrize(
+    "redirect_uri",
+    [
+        "http://localhost.attacker.com/cb",
+        "http://localhost@attacker.com/cb",
+        "http://127.0.0.1.nip.io/cb",
+        "http://example.com/cb",
+        "http://[::1/cb",
+    ],
+)
+async def test_register_rejects_cleartext_redirect_off_loopback(
+    oauth_env: None, client: httpx.AsyncClient, redirect_uri: str
+) -> None:
+    response = await client.post(
+        "/oauth/register", json={"redirect_uris": [CLIENT_REDIRECT, redirect_uri]}
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_redirect_uri"
+    assert "client_id" not in response.json()
+
+
 @pytest.mark.parametrize("problem", ["unregistered-redirect", "forged-client"])
 async def test_authorize_rejects_unregistered_redirect_or_forged_client(
     oauth_env: None, client: httpx.AsyncClient, problem: str
