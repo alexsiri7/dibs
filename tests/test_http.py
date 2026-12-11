@@ -80,6 +80,7 @@ async def sign_in(
         },
     )
     assert authorize.status_code == 302
+    assert_security_headers(authorize)
     location = urlparse(authorize.headers["location"])
     assert location.netloc == "accounts.google.com"
     state = parse_qs(location.query)["state"][0]
@@ -124,6 +125,28 @@ async def test_mcp_without_token_is_401_with_resource_metadata(
         f'resource_metadata="{BASE}/.well-known/oauth-protected-resource"'
         in response.headers["www-authenticate"]
     )
+
+
+def assert_security_headers(response: httpx.Response) -> None:
+    assert response.headers["strict-transport-security"].startswith("max-age=")
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+async def test_public_responses_and_refusals_carry_security_headers(
+    oauth_env: None, client: httpx.AsyncClient
+) -> None:
+    health = await client.get("/health")
+    unauthorized = await client.post("/mcp", json={})
+    misdirected = await client.post("/mcp", json={}, headers={"Host": "attacker.example"})
+
+    assert [health.status_code, unauthorized.status_code, misdirected.status_code] == [
+        200,
+        401,
+        421,
+    ]
+    for response in (health, unauthorized, misdirected):
+        assert_security_headers(response)
 
 
 def access_token(**claims: object) -> str:
@@ -636,6 +659,7 @@ async def test_mcp_answers_on_the_public_host(oauth_env: None) -> None:
 
     assert response.status_code == 200
     assert response.json()["result"]["serverInfo"]["name"] == "dibs"
+    assert_security_headers(response)
 
 
 def test_access_log_omits_oauth_query_values(monkeypatch: pytest.MonkeyPatch) -> None:
