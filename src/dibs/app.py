@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 import uvicorn
 from starlette import status
+from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -28,22 +29,15 @@ def _is_public(path: str) -> bool:
     return path == "/health" or path.startswith(PUBLIC_PREFIXES)
 
 
-def _header(scope: Scope, name: bytes) -> str | None:
-    for key, value in scope.get("headers", []):
-        if key.lower() == name:
-            return value.decode("latin-1")
-    return None
-
-
 def _bearer_token(scope: Scope) -> str | None:
-    scheme, _, token = (_header(scope, b"authorization") or "").partition(" ")
+    scheme, _, token = Headers(scope=scope).get("authorization", "").partition(" ")
     return token.strip() if scheme.lower() == "bearer" else None
 
 
 def _on_public_host(scope: Scope) -> bool:
     # A DNS-rebinding page reaches us under its own hostname, which its Host header carries.
     public_host = urlsplit(os.environ.get(oauth.PUBLIC_BASE_URL, "")).netloc.lower()
-    return bool(public_host) and (_header(scope, b"host") or "").lower() == public_host
+    return bool(public_host) and Headers(scope=scope).get("host", "").lower() == public_host
 
 
 def _challenge() -> str:
