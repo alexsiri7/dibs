@@ -34,7 +34,7 @@ def oauth_env(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 async def client():
     transport = httpx.ASGITransport(app=app.build_app())
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as c:
         yield c
 
 
@@ -203,12 +203,78 @@ async def test_valid_token_reaches_mcp(oauth_env: None) -> None:
         await send({"type": "http.response.body", "body": b""})
 
     transport = httpx.ASGITransport(app=app.require_auth(stub))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as c:
         token = oauth.create_access_token("g-123", OWNER)
         response = await c.post("/mcp", headers={"Authorization": f"Bearer {token}"})
 
     assert response.status_code == 200
     assert calls == ["/mcp"]
+
+
+async def test_mcp_matches_the_public_host_case_insensitively(
+    oauth_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = []
+
+    async def stub(scope, receive, send) -> None:
+        calls.append(scope["path"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    monkeypatch.setenv(oauth.PUBLIC_BASE_URL, "https://Dibs.Example")
+    transport = httpx.ASGITransport(app=app.require_auth(stub))
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as c:
+        token = oauth.create_access_token("g-123", OWNER)
+        response = await c.post(
+            "/mcp", headers={"Authorization": f"Bearer {token}", "Host": "dibs.EXAMPLE"}
+        )
+
+    assert response.status_code == 200
+    assert calls == ["/mcp"]
+
+
+@pytest.mark.parametrize("scope_type", ["http", "websocket"])
+@pytest.mark.parametrize("host", [b"attacker.example", b"localhost:8000", None])
+async def test_mcp_refuses_other_hosts_even_with_a_valid_token(
+    oauth_env: None, scope_type: str, host: bytes | None
+) -> None:
+    calls = []
+    sent = []
+
+    async def stub(scope, receive, send) -> None:
+        calls.append(scope["path"])
+
+    async def receive():
+        return {"type": "websocket.connect" if scope_type == "websocket" else "http.request"}
+
+    async def send(message) -> None:
+        sent.append(message)
+
+    token = oauth.create_access_token("g-123", OWNER).encode()
+    headers = [(b"authorization", b"Bearer " + token)]
+    if host is not None:
+        headers.append((b"host", host))
+    await app.require_auth(stub)(
+        {"type": scope_type, "method": "POST", "path": "/mcp", "headers": headers}, receive, send
+    )
+
+    assert calls == []
+    if scope_type == "websocket":
+        assert [m["type"] for m in sent] == ["websocket.close"]
+    else:
+        assert sent[0]["status"] == 421
+
+
+async def test_mcp_needs_public_base_url_to_accept_any_host(
+    oauth_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = oauth.create_access_token("g-123", OWNER)
+    monkeypatch.delenv(oauth.PUBLIC_BASE_URL)
+    transport = httpx.ASGITransport(app=app.build_app())
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as c:
+        response = await c.post("/mcp", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 421
 
 
 async def test_websocket_without_valid_token_is_closed_before_the_app(oauth_env: None) -> None:
@@ -225,7 +291,8 @@ async def test_websocket_without_valid_token_is_closed_before_the_app(oauth_env:
         sent.append(message)
 
     gate = app.require_auth(stub)
-    for headers in ([], [(b"authorization", b"Bearer garbage")]):
+    host = (b"host", b"dibs.example")
+    for headers in ([host], [host, (b"authorization", b"Bearer garbage")]):
         await gate({"type": "websocket", "path": "/mcp", "headers": headers}, receive, send)
 
     assert calls == []
@@ -245,7 +312,11 @@ async def test_lifespan_and_authorized_websocket_reach_the_app(oauth_env: None) 
     gate = app.require_auth(stub)
     await gate({"type": "lifespan"}, unused, unused)
     await gate(
-        {"type": "websocket", "path": "/mcp", "headers": [(b"authorization", b"Bearer " + token)]},
+        {
+            "type": "websocket",
+            "path": "/mcp",
+            "headers": [(b"host", b"dibs.example"), (b"authorization", b"Bearer " + token)],
+        },
         unused,
         unused,
     )
