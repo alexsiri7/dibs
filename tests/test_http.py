@@ -228,6 +228,7 @@ async def test_other_google_accounts_are_refused(
     assert callback.status_code == 403
     assert "location" not in callback.headers
     assert oauth._auth_codes == {}
+    assert oauth._pending_logins == {}
 
 
 async def test_token_rejects_wrong_pkce_verifier(

@@ -2,7 +2,12 @@ import pytest
 import respx
 from pydantic import ValidationError
 
-from dibs.checks import IANA_RDAP_BOOTSTRAP, check_names
+from dibs.checks import (
+    COMPANIES_HOUSE_API,
+    COMPANIES_HOUSE_API_KEY,
+    IANA_RDAP_BOOTSTRAP,
+    check_names,
+)
 from dibs.models import (
     CheckResult,
     CheckStatus,
@@ -48,10 +53,8 @@ async def test_three_candidates_reported_in_order(respx_mock: respx.MockRouter) 
     reports = await check_names(["Messier", "Onoma", "Dibs"])
 
     assert [r.name for r in reports] == ["Messier", "Onoma", "Dibs"]
-    for r in reports:
-        assert r.companies_house
-        assert r.domains
-        assert r.trademark
+    assert [r.domains[0].domain for r in reports] == ["messier.com", "onoma.com", "dibs.com"]
+    assert all(r.verdict is Verdict.CHECK_MANUALLY for r in reports)
 
 
 async def test_unchecked_names_need_a_manual_check_with_links(respx_mock: respx.MockRouter) -> None:
@@ -224,3 +227,33 @@ async def test_trademark_only_conflict_reports_no_variants() -> None:
 
     assert r.verdict is Verdict.CONFLICT
     assert r.variants == []
+
+
+async def test_real_companies_house_check_triggers_suffix_variants(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv(COMPANIES_HOUSE_API_KEY, "test-key")
+    route = respx_mock.get(COMPANIES_HOUSE_API + "/search/companies").respond(
+        json={
+            "items": [
+                {
+                    "title": "BLUE FERN LTD",
+                    "company_number": "12345678",
+                    "company_status": "active",
+                }
+            ]
+        }
+    )
+
+    [r] = await check_names(["Blue Fern"], domain_check=fixed([]), trademark_check=fixed(CLEAR))
+
+    assert r.verdict is Verdict.CONFLICT
+    assert [(v.name, v.companies_house.status) for v in r.variants] == [
+        ("Blue Fern Labs", CheckStatus.POSSIBLE_CONFLICT),
+        ("Blue Fern Studio", CheckStatus.POSSIBLE_CONFLICT),
+    ]
+    assert sorted(c.request.url.params["q"] for c in route.calls) == [
+        "blue fern",
+        "blue fern labs",
+        "blue fern studio",
+    ]
