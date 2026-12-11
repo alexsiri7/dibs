@@ -80,6 +80,7 @@ async def sign_in(
         },
     )
     assert authorize.status_code == 302
+    assert_security_headers(authorize)
     location = urlparse(authorize.headers["location"])
     assert location.netloc == "accounts.google.com"
     state = parse_qs(location.query)["state"][0]
