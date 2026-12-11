@@ -15,6 +15,10 @@ def fixed(result):
     return check
 
 
+def domain_requests(respx_mock: respx.MockRouter) -> list[str]:
+    return [str(c.request.url) for c in respx_mock.calls if "/domain/" in c.request.url.path]
+
+
 async def test_default_endings(respx_mock: respx.MockRouter) -> None:
     mock_rdap_bootstrap(respx_mock)
     respx_mock.get(url__regex=r"/domain/").respond(404)
@@ -23,7 +27,7 @@ async def test_default_endings(respx_mock: respx.MockRouter) -> None:
 
     assert [d.domain for d in results] == ["dibs.com", "dibs.co.uk", "dibs.ai", "dibs.io"]
     assert all(d.status is DomainStatus.AVAILABLE for d in results)
-    assert {str(c.request.url) for c in respx_mock.calls if "/domain/" in c.request.url.path} == {
+    assert set(domain_requests(respx_mock)) == {
         "https://rdap.verisign.com/com/v1/domain/dibs.com",
         "https://rdap.nominet.uk/uk/domain/dibs.co.uk",
         "https://rdap.nic.ai/domain/dibs.ai",
@@ -115,3 +119,81 @@ async def test_only_reads(respx_mock: respx.MockRouter) -> None:
 
     assert respx_mock.calls
     assert {c.request.method for c in respx_mock.calls} == {"GET"}
+
+
+async def test_non_ascii_name_is_queried_as_punycode(respx_mock: respx.MockRouter) -> None:
+    mock_rdap_bootstrap(respx_mock)
+    respx_mock.get(url__regex=r"/domain/").respond(404)
+
+    [result] = await rdap_domain_check("Café", endings=(".com",))
+
+    assert result.domain == "café.com"
+    assert result.status is DomainStatus.AVAILABLE
+    assert domain_requests(respx_mock) == [
+        "https://rdap.verisign.com/com/v1/domain/xn--caf-dma.com"
+    ]
+
+
+async def test_non_ascii_taken_domain_is_shown_as_typed(respx_mock: respx.MockRouter) -> None:
+    mock_rdap_bootstrap(respx_mock)
+    respx_mock.get(url__regex=r"/domain/").respond(200, json={})
+
+    [result] = await rdap_domain_check("Café", endings=(".com",))
+
+    assert result.domain == "café.com"
+    assert result.status is DomainStatus.TAKEN
+    assert "café.com" in result.evidence.found
+    assert result.evidence.link == "https://rdap.verisign.com/com/v1/domain/xn--caf-dma.com"
+
+
+async def test_punctuation_only_name_needs_manual_check(respx_mock: respx.MockRouter) -> None:
+    mock_rdap_bootstrap(respx_mock)
+    respx_mock.get(url__regex=r"/domain/").respond(404)
+
+    results = await rdap_domain_check("&!")
+
+    assert len(results) == 4
+    assert all(d.status is DomainStatus.CHECK_MANUALLY for d in results)
+    assert domain_requests(respx_mock) == []
+
+
+async def test_malformed_ending_is_not_looked_up(respx_mock: respx.MockRouter) -> None:
+    mock_rdap_bootstrap(respx_mock)
+    respx_mock.get(url__regex=r"/domain/").respond(404)
+
+    [result] = await rdap_domain_check("Dibs", endings=("x/../../help?.com",))
+
+    assert result.status is DomainStatus.CHECK_MANUALLY
+    assert domain_requests(respx_mock) == []
+
+
+async def test_redirects_are_not_followed(respx_mock: respx.MockRouter) -> None:
+    mock_rdap_bootstrap(respx_mock)
+    respx_mock.get("https://rdap.verisign.com/com/v1/domain/dibs.com").respond(
+        302, headers={"Location": "http://evil.example/domain/dibs.com"}
+    )
+    evil = respx_mock.get("http://evil.example/domain/dibs.com").respond(404)
+
+    [result] = await rdap_domain_check("Dibs", endings=(".com",))
+
+    assert result.status is DomainStatus.CHECK_MANUALLY
+    assert not evil.called
+
+
+async def test_only_https_rdap_servers_are_used(respx_mock: respx.MockRouter) -> None:
+    respx_mock.get(IANA_RDAP_BOOTSTRAP).respond(
+        json={
+            "services": [
+                [["com"], ["http://plain.example/", "https://rdap.verisign.com/com/v1/"]],
+                [["kg"], ["http://rdap.cctld.kg/"]],
+            ]
+        }
+    )
+    respx_mock.get(url__regex=r"/domain/").respond(404)
+
+    com, kg = await rdap_domain_check("Dibs", endings=(".com", ".kg"))
+
+    assert com.status is DomainStatus.AVAILABLE
+    assert kg.status is DomainStatus.CHECK_MANUALLY
+    assert "no RDAP service" in kg.evidence.found
+    assert domain_requests(respx_mock) == ["https://rdap.verisign.com/com/v1/domain/dibs.com"]

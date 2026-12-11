@@ -9,10 +9,12 @@ search blocks automated clients.
 import asyncio
 import os
 import re
+import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from urllib.parse import quote, quote_plus
 
 import httpx
+import idna
 from pydantic import BaseModel, ValidationError
 
 from dibs.models import CheckResult, CheckStatus, DomainResult, DomainStatus, Evidence, NameReport
@@ -131,8 +133,15 @@ def _rdap_server(services: dict[str, str], domain: str) -> str | None:
     return None
 
 
-async def _lookup_domain(client: httpx.AsyncClient, server: str, domain: str) -> DomainResult:
-    url = server.rstrip("/") + "/domain/" + domain
+def _https_server(servers: list[str]) -> str | None:
+    """RDAP queries carry the candidate name, so they only go to servers reached over HTTPS."""
+    return next((s for s in servers if isinstance(s, str) and s.startswith("https://")), None)
+
+
+async def _lookup_domain(
+    client: httpx.AsyncClient, server: str, domain: str, ascii_domain: str
+) -> DomainResult:
+    url = server.rstrip("/") + "/domain/" + ascii_domain
     try:
         response = await client.get(url)
     except httpx.HTTPError as e:
@@ -151,25 +160,31 @@ async def _lookup_domain(client: httpx.AsyncClient, server: str, domain: str) ->
 async def rdap_domain_check(
     name: str, endings: Sequence[str] = DEFAULT_DOMAIN_ENDINGS
 ) -> list[DomainResult]:
-    label = re.sub(r"[\W_]", "", name.lower())
+    label = re.sub(r"[\W_]", "", unicodedata.normalize("NFC", name).lower())
     domains = [label + ending for ending in endings]
-    async with httpx.AsyncClient(follow_redirects=True) as client:
+    # Redirects are not followed: a 404 only means "available" when it comes straight from the
+    # server the IANA bootstrap names, and the name must not be sent anywhere else.
+    async with httpx.AsyncClient() as client:
         try:
             response = await client.get(IANA_RDAP_BOOTSTRAP)
             response.raise_for_status()
             services = {
-                tld.lower(): servers[0]
+                tld.lower(): server
                 for tlds, servers in response.json()["services"]
+                if (server := _https_server(servers))
                 for tld in tlds
-                if servers
             }
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
             why = f"RDAP bootstrap registry unavailable ({type(e).__name__})"
             return [_manual_domain_lookup(domain, why) for domain in domains]
 
         async def lookup(domain: str) -> DomainResult:
-            if server := _rdap_server(services, domain):
-                return await _lookup_domain(client, server, domain)
+            try:
+                ascii_domain = idna.encode(domain, uts46=True).decode("ascii")
+            except UnicodeError:  # idna.IDNAError is a UnicodeError
+                return _manual_domain_lookup(domain, "not a valid domain name")
+            if server := _rdap_server(services, ascii_domain):
+                return await _lookup_domain(client, server, domain, ascii_domain)
             return _manual_domain_lookup(domain, "no RDAP service for this ending")
 
         return list(await asyncio.gather(*(lookup(domain) for domain in domains)))
