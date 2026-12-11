@@ -20,7 +20,7 @@ Dibs only ever reads public registers. It never registers, buys, reserves or oth
 
 The MCP server exposes one tool, `check_names`: give it a list of candidate names and, optionally, the domain endings to try (with the leading dot, e.g. `.dev`) and the suffixes to try when a name is taken at Companies House.
 
-The hosted server is meant to be added to Claude.ai as a custom connector at `https://dibs.interstellarai.net/mcp`, signing in with the owner's Google account (see "Deploying" below).
+The hosted server is meant to be added to Claude.ai as a custom connector at `https://dibs.interstellarai.net/mcp`, signing in with the owner's Google account (see "Deploying" below). Access tokens last an hour and Claude.ai renews them, but a sign-in lasts at most 90 days before Google sign-in is needed again.
 
 ## Running locally
 
@@ -45,8 +45,9 @@ The HTTP server (`dibs-http`) also needs these; `.env.example` lists them all.
 - `ALLOWED_GOOGLE_SUB` (optional) — that account's Google `sub` (its stable account ID). When set, sign-in and existing tokens also need it to match, so whoever later holds the mailbox of a reassigned Workspace or custom-domain address can't get in.
 - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` — a Google OAuth web client whose redirect URI is `<PUBLIC_BASE_URL>/oauth/callback`.
 - `PUBLIC_BASE_URL` — the server's public URL, e.g. `https://dibs.interstellarai.net`. Access and refresh tokens are bound to it (as their issuer and audience), so changing it signs everyone out.
+- `TOKENS_NOT_BEFORE` (optional) — a Unix time (e.g. from `date +%s`). Access and refresh tokens issued before it stop working, so setting it to now signs everyone out without making Claude.ai register again.
 
-`dibs-http` refuses to start, naming what is wrong, unless all of them except `ALLOWED_GOOGLE_SUB` are set and `PUBLIC_BASE_URL` is an `https://` URL, so a misconfigured deploy fails its `/health` check. The OAuth endpoints likewise answer 503 when the configuration is incomplete, without saying what is missing; the server log names it.
+`dibs-http` refuses to start, naming what is wrong, unless all of them except `ALLOWED_GOOGLE_SUB` and `TOKENS_NOT_BEFORE` are set, `PUBLIC_BASE_URL` is an `https://` URL and `TOKENS_NOT_BEFORE`, when set, is a whole number, so a misconfigured deploy fails its `/health` check. The OAuth endpoints likewise answer 503 when the configuration is incomplete, without saying what is missing; the server log names it.
 
 ## Deploying (Railway)
 

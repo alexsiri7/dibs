@@ -29,6 +29,7 @@ def oauth_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(oauth.GOOGLE_CLIENT_SECRET, "google-secret")
     monkeypatch.setenv(oauth.PUBLIC_BASE_URL, BASE)
     monkeypatch.delenv(oauth.ALLOWED_GOOGLE_SUB, raising=False)
+    monkeypatch.delenv(oauth.TOKENS_NOT_BEFORE, raising=False)
 
 
 @pytest.fixture
@@ -377,6 +378,7 @@ async def test_sign_in_flow_for_allowed_account(
 
     assert tokens.status_code == 200
     assert tokens.json()["scope"] == oauth.SCOPE
+    assert tokens.json()["expires_in"] == 60 * 60
     assert oauth.verify_access_token(tokens.json()["access_token"])
 
     refreshed = await client.post(
@@ -389,10 +391,83 @@ async def test_sign_in_flow_for_allowed_account(
     )
     assert refreshed.status_code == 200
     assert oauth.verify_access_token(refreshed.json()["access_token"])
+    assert session_start(refreshed.json()["refresh_token"]) == session_start(
+        tokens.json()["refresh_token"]
+    )
 
     reused = await client.post("/oauth/token", data=token_form(code, client_id))
     assert reused.status_code == 400
     assert reused.json()["error"] == "invalid_grant"
+
+
+def session_start(refresh_token: str) -> int:
+    return jwt.decode(refresh_token, options={"verify_signature": False})["auth_time"]
+
+
+async def refresh(client: httpx.AsyncClient, refresh_token: str) -> httpx.Response:
+    return await client.post(
+        "/oauth/token",
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": "client-1",
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "refresh_token",
+    [
+        pytest.param(
+            lambda: oauth.create_refresh_token(
+                "g-123", OWNER, "client-1", auth_time=int(time.time()) - 60 * 60 * 24 * 90
+            ),
+            id="session-too-old",
+        ),
+        pytest.param(
+            lambda: oauth._create_token(
+                "g-123", OWNER, "refresh", oauth.REFRESH_TOKEN_TTL, client_id="client-1"
+            ),
+            id="no-auth-time",
+        ),
+    ],
+)
+async def test_refresh_refuses_expired_or_unknown_sessions(
+    oauth_env: None, client: httpx.AsyncClient, refresh_token
+) -> None:
+    response = await refresh(client, refresh_token())
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_grant"
+    assert "access_token" not in response.json()
+
+
+async def test_tokens_issued_before_tokens_not_before_are_refused(
+    oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    access_token = oauth.create_access_token("g-123", OWNER)
+    refresh_token = oauth.create_refresh_token("g-123", OWNER, "client-1")
+
+    monkeypatch.setenv(oauth.TOKENS_NOT_BEFORE, str(int(time.time()) + 60))
+    assert oauth.verify_access_token(access_token) is None
+    refused = await refresh(client, refresh_token)
+    assert refused.status_code == 400
+    assert refused.json()["error"] == "invalid_grant"
+
+    monkeypatch.setenv(oauth.TOKENS_NOT_BEFORE, str(int(time.time()) - 60))
+    assert oauth.verify_access_token(access_token)
+    assert (await refresh(client, refresh_token)).status_code == 200
+
+
+async def test_invalid_tokens_not_before_fails_closed(
+    oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    access_token = oauth.create_access_token("g-123", OWNER)
+    refresh_token = oauth.create_refresh_token("g-123", OWNER, "client-1")
+    monkeypatch.setenv(oauth.TOKENS_NOT_BEFORE, "yesterday")
+
+    assert oauth.verify_access_token(access_token) is None
+    assert_unconfigured(await refresh(client, refresh_token), oauth.TOKENS_NOT_BEFORE)
 
 
 @pytest.mark.parametrize(
@@ -699,6 +774,7 @@ async def test_hostless_public_base_url_is_not_configured(
         (oauth.PUBLIC_BASE_URL, None),
         (oauth.PUBLIC_BASE_URL, "http://dibs.example"),
         (oauth.PUBLIC_BASE_URL, "https:"),
+        (oauth.TOKENS_NOT_BEFORE, "yesterday"),
     ],
 )
 def test_main_refuses_to_start_misconfigured(
