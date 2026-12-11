@@ -3,6 +3,7 @@
 import copy
 import logging
 import os
+import sys
 from urllib.parse import urlsplit
 
 import uvicorn
@@ -116,6 +117,8 @@ def log_config() -> dict:
 
 
 def main() -> None:
+    if problems := oauth.config_problems():
+        sys.exit("dibs-http is not configured: " + "; ".join(problems))
     uvicorn.run(
         build_app(),
         host="0.0.0.0",

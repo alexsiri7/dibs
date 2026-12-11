@@ -24,7 +24,7 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import jwt
 from starlette.requests import Request
@@ -33,7 +33,7 @@ from starlette.responses import JSONResponse, RedirectResponse, Response
 from dibs.google_oidc import (
     GOOGLE_AUTHORIZE_URL,
     GOOGLE_CLIENT_ID,
-    GOOGLE_CLIENT_SECRET,  # noqa: F401 (re-exported as oauth.GOOGLE_CLIENT_SECRET)
+    GOOGLE_CLIENT_SECRET,
     GOOGLE_TOKEN_URL,  # noqa: F401 (re-exported as oauth.GOOGLE_TOKEN_URL)
     exchange_google_code,
 )
@@ -64,22 +64,39 @@ SCOPE = "mcp"
 
 
 class NotConfiguredError(OAuthUnavailableError):
-    """A required environment variable is unset."""
+    """A required environment variable is unset or invalid.
 
-    def __init__(self, name: str) -> None:
-        super().__init__(name)
-        self.description = f"{name} is not set"
+    The message names the variable, so it goes to the server log, never to the client.
+    """
+
+    description = "The server is not configured"
 
 
 def _env(name: str) -> str:
     value = os.environ.get(name)
     if not value:
-        raise NotConfiguredError(name)
+        raise NotConfiguredError(f"{name} is not set")
     return value
 
 
 def _base_url() -> str:
-    return _env(PUBLIC_BASE_URL).rstrip("/")
+    base = _env(PUBLIC_BASE_URL)
+    if urlsplit(base).scheme != "https":
+        raise NotConfiguredError(f"{PUBLIC_BASE_URL} is not an https:// URL")
+    return base.rstrip("/")
+
+
+def config_problems() -> list[str]:
+    """What the HTTP server's configuration is missing, or has wrong."""
+    required = [SECRET_KEY, ALLOWED_EMAIL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET]
+    checks = [functools.partial(_env, name) for name in required] + [_base_url]
+    problems = []
+    for check in checks:
+        try:
+            check()
+        except NotConfiguredError as exc:
+            problems.append(str(exc))
+    return problems
 
 
 def _callback_url(base: str) -> str:
@@ -99,6 +116,8 @@ def _unavailable_as_503(handler: Handler) -> Handler:
         try:
             return await handler(request)
         except OAuthUnavailableError as exc:
+            if isinstance(exc, NotConfiguredError):
+                logger.error("%s unavailable: %s", request.url.path, exc)
             description = exc.description
         return JSONResponse(
             {"error": "server_error", "error_description": description}, status_code=503
