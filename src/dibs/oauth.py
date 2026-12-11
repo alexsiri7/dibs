@@ -22,7 +22,7 @@ import logging
 import os
 import secrets
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 from urllib.parse import urlencode
 
@@ -86,6 +86,10 @@ def _callback_url(base: str) -> str:
     return f"{base}/oauth/callback"
 
 
+def _resource_url(base: str) -> str:
+    return f"{base}/mcp"
+
+
 Handler = Callable[[Request], Awaitable[Response]]
 
 
@@ -111,8 +115,17 @@ def _account_allowed(sub: str, email: str) -> bool:
 
 
 def _create_token(sub: str, email: str, typ: str, ttl: int) -> str:
+    base = _base_url()
     now = int(time.time())
-    claims = {"sub": sub, "email": email, "typ": typ, "iat": now, "exp": now + ttl}
+    claims = {
+        "iss": base,
+        "aud": _resource_url(base),
+        "sub": sub,
+        "email": email,
+        "typ": typ,
+        "iat": now,
+        "exp": now + ttl,
+    }
     return jwt.encode(claims, _env(SECRET_KEY), algorithm="HS256")
 
 
@@ -124,16 +137,21 @@ def create_refresh_token(sub: str, email: str) -> str:
     return _create_token(sub, email, "refresh", REFRESH_TOKEN_TTL)
 
 
-def _signed_claims(token: str, typ: str) -> dict[str, Any] | None:
+def _signed_claims(
+    token: str, typ: str, issuer: str | None = None, audience: str | None = None
+) -> dict[str, Any] | None:
     try:
-        claims = jwt.decode(token, _env(SECRET_KEY), algorithms=["HS256"])
+        claims = jwt.decode(
+            token, _env(SECRET_KEY), algorithms=["HS256"], issuer=issuer, audience=audience
+        )
     except (jwt.PyJWTError, NotConfiguredError):
         return None
     return claims if claims.get("typ") == typ else None
 
 
 def _user_claims(token: str, typ: str) -> dict[str, Any] | None:
-    claims = _signed_claims(token, typ)
+    base = _base_url()
+    claims = _signed_claims(token, typ, issuer=base, audience=_resource_url(base))
     if claims is None or not _account_allowed(
         str(claims.get("sub", "")), str(claims.get("email", ""))
     ):
@@ -154,14 +172,14 @@ def _pkce_s256(verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
-def _token_response(sub: str, email: str, scope: str) -> JSONResponse:
+def _token_response(sub: str, email: str) -> JSONResponse:
     return JSONResponse(
         {
             "access_token": create_access_token(sub, email),
             "token_type": "bearer",
             "expires_in": ACCESS_TOKEN_TTL,
             "refresh_token": create_refresh_token(sub, email),
-            "scope": scope,
+            "scope": SCOPE,
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -176,6 +194,12 @@ def _bad_request(description: str) -> JSONResponse:
     return JSONResponse(
         {"error": "invalid_request", "error_description": description}, status_code=400
     )
+
+
+def _unknown_resource(params: Mapping[str, Any], base: str) -> bool:
+    """Whether the request names an RFC 8707 ``resource`` other than this server's /mcp."""
+    resource = params.get("resource")
+    return resource is not None and resource != _resource_url(base)
 
 
 def _allowed_redirect_uri(uri: Any) -> bool:
@@ -195,7 +219,7 @@ async def protected_resource_metadata(_request: Request) -> Response:
     base = _base_url()
     return JSONResponse(
         {
-            "resource": f"{base}/mcp",
+            "resource": _resource_url(base),
             "authorization_servers": [base],
             "scopes_supported": [SCOPE],
             "bearer_methods_supported": ["header"],
@@ -243,6 +267,8 @@ async def register(request: Request) -> Response:
         _env(SECRET_KEY),
         algorithm="HS256",
     )
+    # The rest of the requested metadata is replaced (RFC 7591 §3.2.1) by what this server
+    # actually supports, rather than echoed back.
     return JSONResponse(
         {
             "client_id": client_id,
@@ -250,13 +276,13 @@ async def register(request: Request) -> Response:
             # PKCE, redirect_uri binding and ALLOWED_EMAIL are what protect the flow.
             "client_secret": secrets.token_urlsafe(32),
             "redirect_uris": redirect_uris,
-            "client_name": body.get("client_name", ""),
-            "grant_types": body.get("grant_types", ["authorization_code", "refresh_token"]),
-            "response_types": body.get("response_types", ["code"]),
-            "token_endpoint_auth_method": body.get("token_endpoint_auth_method", "none"),
-            "scope": body.get("scope", SCOPE),
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+            "scope": SCOPE,
         },
         status_code=201,
+        headers={"Cache-Control": "no-store"},
     )
 
 
@@ -277,6 +303,8 @@ async def authorize(request: Request) -> Response:
         return _bad_request("PKCE with code_challenge_method=S256 is required")
     if not redirect_uri or redirect_uri not in _registered_redirect_uris(client_id):
         return _bad_request("Unknown client_id or unregistered redirect_uri")
+    if _unknown_resource(params, base):
+        return _token_error("invalid_target", "Unknown resource")
 
     flow_key = secrets.token_urlsafe(32)
     _store(
@@ -287,7 +315,6 @@ async def authorize(request: Request) -> Response:
             "redirect_uri": redirect_uri,
             "code_challenge": code_challenge,
             "client_id": client_id,
-            "scope": params.get("scope", SCOPE),
         },
     )
     google_params = {
@@ -334,7 +361,6 @@ async def callback(request: Request) -> Response:
             "code_challenge": login["code_challenge"],
             "redirect_uri": login["redirect_uri"],
             "client_id": login["client_id"],
-            "scope": login["scope"],
         },
     )
     redirect_params = {"code": auth_code}
@@ -350,14 +376,17 @@ async def callback(request: Request) -> Response:
 @_unavailable_as_503
 async def token(request: Request) -> Response:
     _env(SECRET_KEY)
+    base = _base_url()
     form = await request.form()
     grant_type = str(form.get("grant_type", ""))
+    if _unknown_resource(form, base):
+        return _token_error("invalid_target", "Unknown resource")
 
     if grant_type == "refresh_token":
         claims = _user_claims(str(form.get("refresh_token", "")), "refresh")
         if claims is None:
             return _token_error("invalid_grant", "Invalid or expired refresh_token")
-        return _token_response(claims["sub"], claims["email"], SCOPE)
+        return _token_response(claims["sub"], claims["email"])
 
     if grant_type != "authorization_code":
         return _token_error("unsupported_grant_type", f"Unsupported grant_type: {grant_type}")
@@ -367,10 +396,9 @@ async def token(request: Request) -> Response:
         return _token_error("invalid_grant", "Invalid or expired authorization code")
     if str(form.get("redirect_uri", "")) != grant["redirect_uri"]:
         return _token_error("invalid_grant", "redirect_uri mismatch")
-    client_id = form.get("client_id")
-    if client_id and str(client_id) != grant["client_id"]:
+    if str(form.get("client_id", "")) != grant["client_id"]:
         return _token_error("invalid_grant", "client_id mismatch")
     verifier = str(form.get("code_verifier", ""))
     if not verifier or _pkce_s256(verifier) != grant["code_challenge"]:
         return _token_error("invalid_grant", "PKCE verification failed")
-    return _token_response(grant["sub"], grant["email"], grant["scope"])
+    return _token_response(grant["sub"], grant["email"])
