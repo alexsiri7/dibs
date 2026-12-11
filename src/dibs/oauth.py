@@ -63,6 +63,8 @@ TOKENS_NOT_BEFORE = "TOKENS_NOT_BEFORE"
 ACCESS_TOKEN_TTL = 60 * 60
 REFRESH_TOKEN_TTL = 60 * 60 * 24 * 30
 SESSION_MAX_AGE = 60 * 60 * 24 * 90
+# Anyone can mint HS256-signed client IDs at /oauth/register, so a short key can be cracked offline.
+SECRET_KEY_MIN_BYTES = 32
 
 SCOPE = "mcp"
 
@@ -81,6 +83,13 @@ def _env(name: str) -> str:
     if not value:
         raise NotConfiguredError(f"{name} is not set")
     return value
+
+
+def _secret_key() -> str:
+    key = _env(SECRET_KEY)
+    if len(key.encode()) < SECRET_KEY_MIN_BYTES:
+        raise NotConfiguredError(f"{SECRET_KEY} is shorter than {SECRET_KEY_MIN_BYTES} bytes")
+    return key
 
 
 def _base_url() -> str:
@@ -103,8 +112,9 @@ def _tokens_not_before() -> int:
 
 def config_problems() -> list[str]:
     """What the HTTP server's configuration is missing, or has wrong."""
-    required = [SECRET_KEY, ALLOWED_EMAIL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET]
+    required = [ALLOWED_EMAIL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET]
     checks = [functools.partial(_env, name) for name in required] + [
+        _secret_key,
         _base_url,
         _tokens_not_before,
     ]
@@ -164,7 +174,7 @@ def _create_token(sub: str, email: str, typ: str, ttl: int, **extra: Any) -> str
         "iat": now,
         "exp": now + ttl,
     }
-    return jwt.encode(claims, _env(SECRET_KEY), algorithm="HS256")
+    return jwt.encode(claims, _secret_key(), algorithm="HS256")
 
 
 def create_access_token(sub: str, email: str) -> str:
@@ -188,7 +198,7 @@ def _signed_claims(
 ) -> dict[str, Any] | None:
     try:
         claims = jwt.decode(
-            token, _env(SECRET_KEY), algorithms=["HS256"], issuer=issuer, audience=audience
+            token, _secret_key(), algorithms=["HS256"], issuer=issuer, audience=audience
         )
     except (jwt.PyJWTError, NotConfiguredError):
         return None
@@ -321,7 +331,7 @@ async def register(request: Request) -> Response:
         return JSONResponse({"error": "invalid_redirect_uri"}, status_code=400)
     client_id = jwt.encode(
         {"typ": "client", "redirect_uris": redirect_uris, "iat": int(time.time())},
-        _env(SECRET_KEY),
+        _secret_key(),
         algorithm="HS256",
     )
     # The rest of the requested metadata is replaced (RFC 7591 §3.2.1) by what this server
@@ -346,7 +356,7 @@ async def register(request: Request) -> Response:
 @mcp.custom_route("/oauth/authorize", methods=["GET"])
 @_unavailable_as_503
 async def authorize(request: Request) -> Response:
-    _env(SECRET_KEY)
+    _secret_key()
     google_client_id = _env(GOOGLE_CLIENT_ID)
     base = _base_url()
 
@@ -432,7 +442,7 @@ async def callback(request: Request) -> Response:
 @mcp.custom_route("/oauth/token", methods=["POST"])
 @_unavailable_as_503
 async def token(request: Request) -> Response:
-    _env(SECRET_KEY)
+    _secret_key()
     base = _base_url()
     form = await request.form()
     grant_type = str(form.get("grant_type", ""))
