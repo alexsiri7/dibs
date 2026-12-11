@@ -30,6 +30,14 @@ class DomainStatus(StrEnum):
     CHECK_MANUALLY = "check manually"
 
 
+class Company(BaseModel):
+    """A company on the Companies House register, as its search returns it."""
+
+    title: str
+    company_number: str
+    company_status: str = "unknown"
+
+
 class Evidence(BaseModel):
     found: str
     link: str
