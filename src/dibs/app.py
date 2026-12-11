@@ -3,6 +3,7 @@
 import copy
 import logging
 import os
+from urllib.parse import urlsplit
 
 import uvicorn
 from starlette import status
@@ -27,12 +28,22 @@ def _is_public(path: str) -> bool:
     return path == "/health" or path.startswith(PUBLIC_PREFIXES)
 
 
-def _bearer_token(scope: Scope) -> str | None:
-    for name, value in scope.get("headers", []):
-        if name.lower() == b"authorization":
-            scheme, _, token = value.decode("latin-1").partition(" ")
-            return token.strip() if scheme.lower() == "bearer" else None
+def _header(scope: Scope, name: bytes) -> str | None:
+    for key, value in scope.get("headers", []):
+        if key.lower() == name:
+            return value.decode("latin-1")
     return None
+
+
+def _bearer_token(scope: Scope) -> str | None:
+    scheme, _, token = (_header(scope, b"authorization") or "").partition(" ")
+    return token.strip() if scheme.lower() == "bearer" else None
+
+
+def _on_public_host(scope: Scope) -> bool:
+    # A DNS-rebinding page reaches us under its own hostname, which its Host header carries.
+    public_host = urlsplit(os.environ.get(oauth.PUBLIC_BASE_URL, "")).netloc.lower()
+    return bool(public_host) and (_header(scope, b"host") or "").lower() == public_host
 
 
 def _challenge() -> str:
@@ -46,24 +57,28 @@ def _challenge() -> str:
 
 
 def require_auth(app: ASGIApp) -> ASGIApp:
-    """Let only requests with a valid access token past, except to the public paths."""
+    """Let only requests to the public host with a valid access token past, except to the
+    public paths."""
 
     async def gate(scope: Scope, receive: Receive, send: Send) -> None:
         # Lifespan must reach the app so the MCP session manager starts.
         if scope["type"] == "lifespan" or _is_public(scope["path"]):
             await app(scope, receive, send)
             return
-        token = _bearer_token(scope)
-        if token and oauth.verify_access_token(token):
+        if not _on_public_host(scope):
+            refusal: ASGIApp = JSONResponse({"error": "misdirected_request"}, status_code=421)
+        elif (token := _bearer_token(scope)) and oauth.verify_access_token(token):
             await app(scope, receive, send)
             return
+        else:
+            refusal = JSONResponse(
+                {"error": "unauthorized"},
+                status_code=401,
+                headers={"www-authenticate": _challenge()},
+            )
         if scope["type"] == "websocket":
-            await WebSocketClose(code=status.WS_1008_POLICY_VIOLATION)(scope, receive, send)
-            return
-        response = JSONResponse(
-            {"error": "unauthorized"}, status_code=401, headers={"www-authenticate": _challenge()}
-        )
-        await response(scope, receive, send)
+            refusal = WebSocketClose(code=status.WS_1008_POLICY_VIOLATION)
+        await refusal(scope, receive, send)
 
     return gate
 

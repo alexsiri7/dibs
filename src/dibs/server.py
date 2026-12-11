@@ -13,8 +13,8 @@ mcp = FastMCP(
     "dibs",
     stateless_http=True,
     json_response=True,
-    # Bearer auth gates /mcp (dibs.app); the SDK's localhost-only Host check would reject the
-    # public domain.
+    # dibs.app checks the Host header against PUBLIC_BASE_URL, and the bearer token, in front of
+    # /mcp; the SDK's check would need the public host before PUBLIC_BASE_URL is read.
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
 )
 
