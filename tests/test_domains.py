@@ -1,7 +1,10 @@
+import asyncio
+
 import httpx
 import respx
-from conftest import mock_rdap_bootstrap
+from conftest import BOOTSTRAP, mock_rdap_bootstrap
 
+from dibs import checks
 from dibs.checks import IANA_RDAP_BOOTSTRAP, check_names, rdap_domain_check
 from dibs.models import CheckResult, CheckStatus, DomainStatus, Verdict
 
@@ -109,6 +112,47 @@ async def test_bootstrap_malformed_means_check_manually(respx_mock: respx.MockRo
 
     assert len(results) == 4
     assert all(d.status is DomainStatus.CHECK_MANUALLY for d in results)
+
+
+async def test_batch_fetches_the_bootstrap_once(respx_mock: respx.MockRouter) -> None:
+    async def slow_bootstrap(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.01)
+        return httpx.Response(200, json=BOOTSTRAP)
+
+    bootstrap = respx_mock.get(IANA_RDAP_BOOTSTRAP).mock(side_effect=slow_bootstrap)
+    respx_mock.get(url__regex=r"/domain/").respond(404)
+
+    reports = await check_names(
+        ["Messier", "Onoma", "Dibs"], company_check=fixed(CLEAR), trademark_check=fixed(CLEAR)
+    )
+
+    assert bootstrap.call_count == 1
+    assert all(d.status is DomainStatus.AVAILABLE for r in reports for d in r.domains)
+
+
+async def test_failed_bootstrap_fetch_is_retried(respx_mock: respx.MockRouter) -> None:
+    respx_mock.get(IANA_RDAP_BOOTSTRAP).mock(
+        side_effect=[httpx.Response(500), httpx.Response(200, json=BOOTSTRAP)]
+    )
+    respx_mock.get(url__regex=r"/domain/").respond(404)
+
+    first = await rdap_domain_check("Dibs")
+    second = await rdap_domain_check("Dibs")
+
+    assert all(d.status is DomainStatus.CHECK_MANUALLY for d in first)
+    assert all(d.status is DomainStatus.AVAILABLE for d in second)
+
+
+async def test_bootstrap_is_fetched_again_once_stale(respx_mock: respx.MockRouter) -> None:
+    bootstrap = respx_mock.get(IANA_RDAP_BOOTSTRAP).respond(json=BOOTSTRAP)
+    respx_mock.get(url__regex=r"/domain/").respond(404)
+
+    await rdap_domain_check("Dibs")
+    fetched_at, services = checks._rdap_services_cache
+    checks._rdap_services_cache = (fetched_at - checks._RDAP_BOOTSTRAP_TTL - 1, services)
+    await rdap_domain_check("Dibs")
+
+    assert bootstrap.call_count == 2
 
 
 async def test_only_reads(respx_mock: respx.MockRouter) -> None:

@@ -19,6 +19,38 @@ async def call_check_names(arguments: dict) -> list[dict]:
     return result.structuredContent["result"]
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"names": ["N"] * (server.MAX_NAMES + 1)},
+        {"names": ["x" * (server.MAX_NAME_LENGTH + 1)]},
+        {"names": ["Dibs"], "endings": [".com"] * (server.MAX_ENDINGS + 1)},
+        {"names": ["Dibs"], "endings": ["." + "x" * server.MAX_ENDING_LENGTH]},
+        {"names": ["Dibs"], "suffixes": ["Labs"] * (server.MAX_SUFFIXES + 1)},
+        {"names": ["Dibs"], "suffixes": ["x" * (server.MAX_SUFFIX_LENGTH + 1)]},
+    ],
+)
+async def test_oversized_input_is_refused_before_anything_is_sent(
+    arguments: dict, respx_mock: respx.MockRouter
+) -> None:
+    mock_rdap(respx_mock)
+
+    async with create_connected_server_and_client_session(server.mcp) as session:
+        result = await session.call_tool("check_names", arguments)
+
+    assert result.isError
+    assert not respx_mock.calls
+
+
+async def test_largest_batch_is_checked(respx_mock: respx.MockRouter) -> None:
+    mock_rdap(respx_mock)
+    names = [f"Name {i}" for i in range(server.MAX_NAMES)]
+
+    reports = await call_check_names({"names": names})
+
+    assert [r["name"] for r in reports] == names
+
+
 async def test_exposes_one_read_only_tool() -> None:
     async with create_connected_server_and_client_session(server.mcp) as session:
         tools = (await session.list_tools()).tools

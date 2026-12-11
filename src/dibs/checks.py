@@ -10,6 +10,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from urllib.parse import quote, quote_plus
@@ -31,6 +32,9 @@ IPO_TRADEMARK_SEARCH = "https://trademarks.ipo.gov.uk/ipo-tmtext"
 COMPANIES_HOUSE_API = "https://api.company-information.service.gov.uk"
 COMPANIES_HOUSE_SITE = "https://find-and-update.company-information.service.gov.uk"
 COMPANIES_HOUSE_API_KEY = "COMPANIES_HOUSE_API_KEY"
+# Paces outbound requests so one batch can't burn the Companies House quota or trip RDAP rate
+# limits.
+_MAX_CONCURRENT_CHECKS = 4
 
 logger = logging.getLogger(__name__)
 
@@ -257,6 +261,31 @@ def _https_server(servers: list[str]) -> str | None:
     return next((s for s in servers if isinstance(s, str) and s.startswith("https://")), None)
 
 
+# The IANA bootstrap file changes rarely; fetching it once an hour, not once per name, keeps a
+# batch from hammering IANA. A failed fetch is not cached, so the next name retries.
+_RDAP_BOOTSTRAP_TTL = 60 * 60
+_rdap_services_cache: tuple[float, dict[str, str]] | None = None
+_rdap_services_lock = asyncio.Lock()
+
+
+async def _rdap_services(client: httpx.AsyncClient) -> dict[str, str]:
+    """The HTTPS RDAP server for each ending in the IANA bootstrap file."""
+    global _rdap_services_cache
+    async with _rdap_services_lock:
+        cache = _rdap_services_cache
+        if cache is None or time.monotonic() - cache[0] > _RDAP_BOOTSTRAP_TTL:
+            response = await client.get(IANA_RDAP_BOOTSTRAP)
+            response.raise_for_status()
+            services = {
+                tld.lower(): server
+                for tlds, servers in response.json()["services"]
+                if (server := _https_server(servers))
+                for tld in tlds
+            }
+            cache = _rdap_services_cache = (time.monotonic(), services)
+        return cache[1]
+
+
 async def _lookup_domain(
     client: httpx.AsyncClient, server: str, domain: str, ascii_domain: str
 ) -> DomainResult:
@@ -285,14 +314,7 @@ async def rdap_domain_check(
     # server the IANA bootstrap names, and the name must not be sent anywhere else.
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(IANA_RDAP_BOOTSTRAP)
-            response.raise_for_status()
-            services = {
-                tld.lower(): server
-                for tlds, servers in response.json()["services"]
-                if (server := _https_server(servers))
-                for tld in tlds
-            }
+            services = await _rdap_services(client)
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
             why = f"RDAP bootstrap registry unavailable ({type(e).__name__})"
             return [_manual_domain_lookup(domain, why) for domain in domains]
@@ -331,12 +353,15 @@ async def check_names(
     suffixes: Sequence[str] = DEFAULT_SUFFIXES,
 ) -> list[NameReport]:
     """One report per name, in the order given. A name taken at Companies House also gets a
-    report for each suffix variant; variants are not suffixed again."""
+    report for each suffix variant; variants are not suffixed again. At most
+    _MAX_CONCURRENT_CHECKS names, variants included, are checked at once."""
+    slots = asyncio.Semaphore(_MAX_CONCURRENT_CHECKS)
 
     async def check(name: str) -> NameReport:
-        companies_house, domains, trademark = await asyncio.gather(
-            company_check(name), domain_check(name), trademark_check(name)
-        )
+        async with slots:
+            companies_house, domains, trademark = await asyncio.gather(
+                company_check(name), domain_check(name), trademark_check(name)
+            )
         return NameReport(
             name=name, companies_house=companies_house, domains=domains, trademark=trademark
         )
