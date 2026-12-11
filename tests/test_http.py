@@ -222,16 +222,23 @@ async def test_sign_in_flow_for_allowed_account(
     ],
 )
 async def test_other_google_accounts_are_refused(
-    oauth_env: None, client: httpx.AsyncClient, respx_mock: respx.MockRouter, id_token: str
+    oauth_env: None,
+    client: httpx.AsyncClient,
+    respx_mock: respx.MockRouter,
+    caplog: pytest.LogCaptureFixture,
+    id_token: str,
 ) -> None:
     respx_mock.post(oauth.GOOGLE_TOKEN_URL).respond(json={"id_token": id_token})
 
-    callback = await sign_in(client)
+    with caplog.at_level(logging.DEBUG):
+        callback = await sign_in(client)
 
     assert callback.status_code == 403
     assert "location" not in callback.headers
     assert oauth._auth_codes == {}
     assert oauth._pending_logins == {}
+    refused_email = jwt.decode(id_token, options={"verify_signature": False})["email"]
+    assert refused_email not in caplog.text
 
 
 async def test_token_rejects_wrong_pkce_verifier(
