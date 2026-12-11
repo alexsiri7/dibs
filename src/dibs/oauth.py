@@ -10,9 +10,9 @@ Implements the MCP Authorization spec
   - GET  /oauth/callback   ← Google redirects back with an auth code
   - POST /oauth/token      → issues HS256 JWT access and refresh tokens
 
-Only the Google account named by ALLOWED_EMAIL gets a token; with ALLOWED_EMAIL unset nobody
-does. Client IDs and refresh tokens are signed JWTs so they survive a redeploy; pending logins
-and authorization codes live in memory for a few minutes.
+Only the Google account named by ALLOWED_EMAIL (and, when set, ALLOWED_GOOGLE_SUB) gets a
+token; with ALLOWED_EMAIL unset nobody does. Client IDs and refresh tokens are signed JWTs so
+they survive a redeploy; pending logins and authorization codes live in memory for a few minutes.
 """
 
 import base64
@@ -54,6 +54,7 @@ logger = logging.getLogger(__name__)
 
 SECRET_KEY = "SECRET_KEY"
 ALLOWED_EMAIL = "ALLOWED_EMAIL"
+ALLOWED_GOOGLE_SUB = "ALLOWED_GOOGLE_SUB"
 PUBLIC_BASE_URL = "PUBLIC_BASE_URL"
 
 ACCESS_TOKEN_TTL = 60 * 60 * 24 * 7
@@ -102,8 +103,11 @@ def _unavailable_as_503(handler: Handler) -> Handler:
     return wrapper
 
 
-def _email_allowed(email: str) -> bool:
-    return email.casefold() == _env(ALLOWED_EMAIL).casefold()
+def _account_allowed(sub: str, email: str) -> bool:
+    if email.casefold() != _env(ALLOWED_EMAIL).casefold():
+        return False
+    allowed_sub = os.environ.get(ALLOWED_GOOGLE_SUB)
+    return not allowed_sub or sub == allowed_sub
 
 
 def _create_token(sub: str, email: str, typ: str, ttl: int) -> str:
@@ -130,7 +134,9 @@ def _signed_claims(token: str, typ: str) -> dict[str, Any] | None:
 
 def _user_claims(token: str, typ: str) -> dict[str, Any] | None:
     claims = _signed_claims(token, typ)
-    if claims is None or not _email_allowed(str(claims.get("email", ""))):
+    if claims is None or not _account_allowed(
+        str(claims.get("sub", "")), str(claims.get("email", ""))
+    ):
         return None
     return claims
 
