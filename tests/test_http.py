@@ -566,6 +566,10 @@ async def test_other_google_accounts_are_refused(
         pytest.param(httpx.Response(200, text="<html>"), id="not-json"),
         pytest.param(httpx.Response(200, json={}), id="no-id-token"),
         pytest.param(httpx.Response(200, json={"id_token": "garbage"}), id="undecodable"),
+        pytest.param(httpx.Response(200, json={"id_token": google_id_token("")}), id="no-email"),
+        pytest.param(
+            httpx.Response(200, json={"id_token": google_id_token(OWNER, sub="")}), id="no-sub"
+        ),
     ],
 )
 async def test_google_failures_are_server_errors_not_refusals(
