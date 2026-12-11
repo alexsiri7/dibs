@@ -278,6 +278,12 @@ async def test_special_characters_are_encoded_in_the_manual_check_link(
         ("Blue Fern", "BLUE FERN LLP"),
         ("Two Ferns", "2 FERNS LTD"),
         ("Café Fern", "CAFE FERN LTD"),
+        ("Fern™", "FERN LTD"),
+        ("Interstellar AI", "INTERSTELLAR AI COMPANY UK LTD"),
+        (
+            "Northern Lights Renewable Energy Consulting And Engineering North",
+            "NORTHERN LIGHTS RENEWABLE ENERGY CONSULTING AND ENGINEERING SOUTH LTD",
+        ),
     ],
 )
 async def test_statutory_same_as_rules(respx_mock: respx.MockRouter, name: str, title: str) -> None:
@@ -318,8 +324,8 @@ def unrelated(count: int, start: int = 0) -> list[dict]:
 async def test_reads_every_page(respx_mock: respx.MockRouter) -> None:
     pages = {
         "0": page(250, *unrelated(100)),
-        "100": page(250, *unrelated(100, 100)),
-        "200": page(250, *unrelated(49, 200), company("BLUE FERN LTD", "22222222")),
+        "100": {"items": unrelated(100, 100)},
+        "200": {"items": [*unrelated(49, 200), company("BLUE FERN LTD", "22222222")]},
     }
     route = respx_mock.get(SEARCH).mock(
         side_effect=lambda request: httpx.Response(

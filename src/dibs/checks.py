@@ -110,7 +110,7 @@ def _name_words(name: str) -> tuple[str, ...]:
     Approximations: accent folding stands in for the paragraph 2 character table, symbols are
     read as words even when not separated by spaces, and a leading "@" is not dropped.
     """
-    text = unicodedata.normalize("NFKD", name).casefold()
+    text = unicodedata.normalize("NFD", name).casefold()
     text = "".join(c for c in text if not unicodedata.combining(c))
     for symbol, word in _SYMBOL_WORDS.items():
         text = text.replace(symbol, f" {word} ")
@@ -167,6 +167,7 @@ _MAX_SEARCH_RESULTS = 400
 async def _search_companies(client: httpx.AsyncClient, query: str) -> tuple[list[_Company], int]:
     """Pages through the search; returns the companies read and how many the search found."""
     companies: list[_Company] = []
+    total: int | None = None
     while True:
         response = await client.get(
             COMPANIES_HOUSE_API + "/search/companies",
@@ -175,8 +176,12 @@ async def _search_companies(client: httpx.AsyncClient, query: str) -> tuple[list
         response.raise_for_status()
         page = _CompanySearch.model_validate_json(response.content)
         companies += page.items
-        total = len(companies) if page.total_results is None else page.total_results
-        if len(companies) >= total or not page.items or total > _MAX_SEARCH_RESULTS:
+        if page.total_results is not None:
+            total = page.total_results
+        if total is None:
+            if len(page.items) < _SEARCH_PAGE_SIZE:
+                return companies, len(companies)
+        elif len(companies) >= total or not page.items or total > _MAX_SEARCH_RESULTS:
             return companies, total
 
 
