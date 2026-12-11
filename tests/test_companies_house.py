@@ -265,3 +265,109 @@ async def test_special_characters_are_encoded_in_the_manual_check_link(
 
     assert result.status is CheckStatus.CHECK_MANUALLY
     assert result.evidence.link == SITE + "/search/companies?q=Fern+%26+Co"
+
+
+@pytest.mark.usefixtures("api_key")
+@pytest.mark.parametrize(
+    ("name", "title"),
+    [
+        ("Fern and Moss", "FERN & MOSS LIMITED"),
+        ("The Blue Ferns PLC", "BLUE FERN LTD"),
+        ("Blue Fern & Co", "BLUE FERN LTD"),
+        ("Blue Fern", "BLUE FERN UK LTD"),
+        ("Blue Fern", "BLUE FERN LLP"),
+        ("Two Ferns", "2 FERNS LTD"),
+        ("Café Fern", "CAFE FERN LTD"),
+    ],
+)
+async def test_statutory_same_as_rules(respx_mock: respx.MockRouter, name: str, title: str) -> None:
+    mock_search(respx_mock, company(title))
+
+    result = await companies_house_check(name)
+
+    assert result.status is CheckStatus.CONFLICT
+
+
+@pytest.mark.usefixtures("api_key")
+async def test_plural_is_still_a_near_match_mid_name(respx_mock: respx.MockRouter) -> None:
+    mock_search(respx_mock, company("BLUE FERNS STUDIO LTD"))
+
+    result = await companies_house_check("Blue Ferns")
+
+    assert result.status is CheckStatus.POSSIBLE_CONFLICT
+
+
+@pytest.mark.usefixtures("api_key")
+async def test_number_words_are_searched_as_written(respx_mock: respx.MockRouter) -> None:
+    route = mock_search(respx_mock)
+
+    await companies_house_check("Path to Market")
+
+    assert route.calls.last.request.url.params["q"] == "path to market"
+
+
+def page(total: int, *companies: dict) -> dict:
+    return {"total_results": total, "items": list(companies)}
+
+
+def unrelated(count: int, start: int = 0) -> list[dict]:
+    return [company(f"OAK {i} LTD", str(i)) for i in range(start, start + count)]
+
+
+@pytest.mark.usefixtures("api_key")
+async def test_reads_every_page(respx_mock: respx.MockRouter) -> None:
+    pages = {
+        "0": page(250, *unrelated(100)),
+        "100": page(250, *unrelated(100, 100)),
+        "200": page(250, *unrelated(49, 200), company("BLUE FERN LTD", "22222222")),
+    }
+    route = respx_mock.get(SEARCH).mock(
+        side_effect=lambda request: httpx.Response(
+            200, json=pages[request.url.params["start_index"]]
+        )
+    )
+
+    result = await companies_house_check("Blue Fern")
+
+    assert result.status is CheckStatus.CONFLICT
+    assert result.evidence.link == SITE + "/company/22222222"
+    assert [call.request.url.params["start_index"] for call in route.calls] == ["0", "100", "200"]
+
+
+@pytest.mark.usefixtures("api_key")
+async def test_too_many_matches_to_read_means_check_manually(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route = respx_mock.get(SEARCH).respond(json=page(10000, *unrelated(100)))
+
+    result = await companies_house_check("Blue Fern")
+
+    assert result.status is CheckStatus.CHECK_MANUALLY
+    assert result.evidence.link == SITE + "/search/companies?q=Blue+Fern"
+    assert len(route.calls) == 1
+
+
+@pytest.mark.usefixtures("api_key")
+async def test_too_many_matches_still_reports_a_match_it_read(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.get(SEARCH).respond(
+        json=page(10000, *unrelated(99), company("BLUE FERN STUDIO LTD"))
+    )
+
+    result = await companies_house_check("Blue Fern")
+
+    assert result.status is CheckStatus.POSSIBLE_CONFLICT
+
+
+@pytest.mark.usefixtures("api_key")
+@pytest.mark.parametrize("second_page", [httpx.Response(503), httpx.Response(200, json=page(150))])
+async def test_an_unread_later_page_means_check_manually(
+    respx_mock: respx.MockRouter, second_page: httpx.Response
+) -> None:
+    respx_mock.get(SEARCH, params={"start_index": "0"}).respond(json=page(150, *unrelated(100)))
+    respx_mock.get(SEARCH, params={"start_index": "100"}).mock(return_value=second_page)
+
+    result = await companies_house_check("Blue Fern")
+
+    assert result.status is CheckStatus.CHECK_MANUALLY
