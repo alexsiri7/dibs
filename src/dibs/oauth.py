@@ -17,13 +17,12 @@ Access tokens last an hour; refresh tokens renew a sign-in for at most SESSION_M
 TOKENS_NOT_BEFORE revokes every access and refresh token issued before it.
 """
 
-import base64
+import dataclasses
 import functools
-import hashlib
 import logging
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
@@ -48,14 +47,24 @@ from dibs.google_oidc import (
     GoogleSignInError,
     exchange_google_code,
 )
-from dibs.oauth_store import PENDING_TTL, OAuthUnavailableError, _auth_codes, _store, _take
+from dibs.oauth_rules import (
+    AuthorizationGrant,
+    PendingLogin,
+    Rejection,
+    Session,
+    client_redirect_url,
+    parse_authorization_request,
+    redeem,
+    renew,
+    unknown_resource,
+)
+from dibs.oauth_store import PENDING_TTL, OAuthUnavailableError, auth_codes
 from dibs.server import mcp
 
 logger = logging.getLogger(__name__)
 
 ACCESS_TOKEN_TTL = 60 * 60
 REFRESH_TOKEN_TTL = 60 * 60 * 24 * 30
-SESSION_MAX_AGE = 60 * 60 * 24 * 90
 
 SCOPE = "mcp"
 
@@ -157,36 +166,30 @@ def verify_access_token(token: str) -> dict[str, Any] | None:
         return None
 
 
-def _pkce_s256(verifier: str) -> str:
-    """``BASE64URL(SHA256(verifier))`` with no padding (RFC 7636 §4.6)."""
-    digest = hashlib.sha256(verifier.encode()).digest()
-    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-
-
-def _token_response(
-    sub: str, email: str, client_id: str, auth_time: int | None = None
-) -> JSONResponse:
+def _token_response(session: Session) -> JSONResponse:
     return JSONResponse(
         {
-            "access_token": create_access_token(sub, email),
+            "access_token": create_access_token(session.sub, session.email),
             "token_type": "bearer",
             "expires_in": ACCESS_TOKEN_TTL,
-            "refresh_token": create_refresh_token(sub, email, client_id, auth_time),
+            "refresh_token": create_refresh_token(
+                session.sub, session.email, session.client_id, session.auth_time
+            ),
             "scope": SCOPE,
         },
         headers={"Cache-Control": "no-store"},
     )
 
 
-def _token_error(error: str, description: str) -> JSONResponse:
+def _rejected(rejection: Rejection) -> JSONResponse:
     """RFC 6749 §5.2 error response."""
-    return JSONResponse({"error": error, "error_description": description}, status_code=400)
+    return JSONResponse(
+        {"error": rejection.error, "error_description": rejection.description}, status_code=400
+    )
 
 
 def _bad_request(description: str) -> JSONResponse:
-    return JSONResponse(
-        {"error": "invalid_request", "error_description": description}, status_code=400
-    )
+    return _rejected(Rejection("invalid_request", description))
 
 
 def _access_denied() -> JSONResponse:
@@ -197,12 +200,6 @@ def _access_denied() -> JSONResponse:
         },
         status_code=403,
     )
-
-
-def _unknown_resource(params: Mapping[str, Any], base: str) -> bool:
-    """Whether the request names an RFC 8707 ``resource`` other than this server's /mcp."""
-    resource = params.get("resource")
-    return resource is not None and resource != _resource_url(base)
 
 
 def _allowed_redirect_uri(uri: Any) -> bool:
@@ -221,6 +218,18 @@ def _allowed_redirect_uri(uri: Any) -> bool:
 def _registered_redirect_uris(client_id: str) -> list[str]:
     claims = _signed_claims(client_id, "client")
     return claims.get("redirect_uris", []) if claims else []
+
+
+def _pending_login(state: str) -> PendingLogin | None:
+    claims = _signed_claims(state, "login")
+    if claims is None:
+        return None
+    return PendingLogin(
+        client_id=claims["client_id"],
+        redirect_uri=claims["redirect_uri"],
+        code_challenge=claims["code_challenge"],
+        client_state=claims["client_state"],
+    )
 
 
 @mcp.custom_route("/.well-known/oauth-protected-resource", methods=["GET"])
@@ -303,29 +312,15 @@ async def authorize(request: Request) -> Response:
     google_client_id = env(GOOGLE_CLIENT_ID)
     base = base_url()
 
-    params = request.query_params
-    client_id = params.get("client_id", "")
-    redirect_uri = params.get("redirect_uri", "")
-    code_challenge = params.get("code_challenge", "")
-    if params.get("response_type", "code") != "code":
-        return _bad_request("Only response_type=code is supported")
-    if not code_challenge or params.get("code_challenge_method", "S256") != "S256":
-        return _bad_request("PKCE with code_challenge_method=S256 is required")
-    if not redirect_uri or redirect_uri not in _registered_redirect_uris(client_id):
-        return _bad_request("Unknown client_id or unregistered redirect_uri")
-    if _unknown_resource(params, base):
-        return _token_error("invalid_target", "Unknown resource")
+    login = parse_authorization_request(
+        request.query_params, _registered_redirect_uris, _resource_url(base)
+    )
+    if isinstance(login, Rejection):
+        return _rejected(login)
 
     # Signed rather than stored, so a flood of sign-ins has no server-side store to fill.
     login_state = jwt.encode(
-        {
-            "typ": "login",
-            "client_state": params.get("state"),
-            "redirect_uri": redirect_uri,
-            "code_challenge": code_challenge,
-            "client_id": client_id,
-            "exp": int(time.time()) + PENDING_TTL,
-        },
+        {"typ": "login", **dataclasses.asdict(login), "exp": int(time.time()) + PENDING_TTL},
         secret_key(),
         algorithm="HS256",
     )
@@ -350,7 +345,7 @@ async def callback(request: Request) -> Response:
     code, state = params.get("code"), params.get("state")
     if not code or not state:
         return _bad_request("code and state are required")
-    login = _signed_claims(state, "login")
+    login = _pending_login(state)
     if login is None:
         return _bad_request("Invalid or expired login")
 
@@ -364,24 +359,17 @@ async def callback(request: Request) -> Response:
         return _access_denied()
 
     auth_code = secrets.token_urlsafe(32)
-    _store(
-        _auth_codes,
+    auth_codes.put(
         auth_code,
-        {
-            "sub": user.sub,
-            "email": user.email,
-            "code_challenge": login["code_challenge"],
-            "redirect_uri": login["redirect_uri"],
-            "client_id": login["client_id"],
-        },
+        AuthorizationGrant(
+            sub=user.sub,
+            email=user.email,
+            client_id=login.client_id,
+            redirect_uri=login.redirect_uri,
+            code_challenge=login.code_challenge,
+        ),
     )
-    redirect_params = {"code": auth_code}
-    if login["client_state"] is not None:
-        redirect_params["state"] = login["client_state"]
-    separator = "&" if "?" in login["redirect_uri"] else "?"
-    return RedirectResponse(
-        f"{login['redirect_uri']}{separator}{urlencode(redirect_params)}", status_code=302
-    )
+    return RedirectResponse(client_redirect_url(login, auth_code), status_code=302)
 
 
 @mcp.custom_route("/oauth/token", methods=["POST"])
@@ -391,31 +379,18 @@ async def token(request: Request) -> Response:
     base = base_url()
     form = await request.form()
     grant_type = str(form.get("grant_type", ""))
-    if _unknown_resource(form, base):
-        return _token_error("invalid_target", "Unknown resource")
+    if unknown_resource(form, _resource_url(base)):
+        return _rejected(Rejection("invalid_target", "Unknown resource"))
 
     if grant_type == "refresh_token":
-        claims = _user_claims(str(form.get("refresh_token", "")), "refresh")
-        if claims is None:
-            return _token_error("invalid_grant", "Invalid or expired refresh_token")
-        if str(form.get("client_id", "")) != claims.get("client_id"):
-            return _token_error("invalid_grant", "client_id mismatch")
-        auth_time = claims.get("auth_time")
-        if not isinstance(auth_time, int) or time.time() - auth_time >= SESSION_MAX_AGE:
-            return _token_error("invalid_grant", "Session expired; sign in again")
-        return _token_response(claims["sub"], claims["email"], claims["client_id"], auth_time)
-
-    if grant_type != "authorization_code":
-        return _token_error("unsupported_grant_type", f"Unsupported grant_type: {grant_type}")
-
-    grant = _take(_auth_codes, str(form.get("code", "")))
-    if grant is None:
-        return _token_error("invalid_grant", "Invalid or expired authorization code")
-    if str(form.get("redirect_uri", "")) != grant["redirect_uri"]:
-        return _token_error("invalid_grant", "redirect_uri mismatch")
-    if str(form.get("client_id", "")) != grant["client_id"]:
-        return _token_error("invalid_grant", "client_id mismatch")
-    verifier = str(form.get("code_verifier", ""))
-    if not verifier or _pkce_s256(verifier) != grant["code_challenge"]:
-        return _token_error("invalid_grant", "PKCE verification failed")
-    return _token_response(grant["sub"], grant["email"], grant["client_id"])
+        refresh_claims = _user_claims(str(form.get("refresh_token", "")), "refresh")
+        session = renew(refresh_claims, form, time.time())
+    elif grant_type == "authorization_code":
+        session = redeem(auth_codes.take(str(form.get("code", ""))), form)
+    else:
+        return _rejected(
+            Rejection("unsupported_grant_type", f"Unsupported grant_type: {grant_type}")
+        )
+    if isinstance(session, Rejection):
+        return _rejected(session)
+    return _token_response(session)

@@ -411,7 +411,7 @@ async def test_authorize_flood_does_not_block_sign_in(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(oauth_store, "MAX_PENDING", 2)
+    monkeypatch.setattr(oauth_store.auth_codes, "capacity", 2)
     respx_mock.post(google_oidc.GOOGLE_TOKEN_URL).respond(json={"id_token": google_id_token(OWNER)})
     attacker = await register(client)
     for _ in range(5):
@@ -553,7 +553,7 @@ async def test_other_google_accounts_are_refused(
 
     assert callback.status_code == 403
     assert "location" not in callback.headers
-    assert oauth_store._auth_codes == {}
+    assert len(oauth_store.auth_codes) == 0
     refused_email = jwt.decode(id_token, options={"verify_signature": False})["email"]
     assert refused_email not in caplog.text
 
@@ -585,7 +585,7 @@ async def test_google_failures_are_server_errors_not_refusals(
     assert callback.status_code == 503
     assert callback.json()["error"] == "server_error"
     assert "location" not in callback.headers
-    assert oauth_store._auth_codes == {}
+    assert len(oauth_store.auth_codes) == 0
 
 
 def test_access_tokens_for_another_google_sub_are_refused(
