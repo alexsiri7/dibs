@@ -7,6 +7,7 @@ search blocks automated clients.
 """
 
 import asyncio
+import logging
 import os
 import re
 import unicodedata
@@ -30,6 +31,8 @@ IPO_TRADEMARK_SEARCH = "https://trademarks.ipo.gov.uk/ipo-tmtext"
 COMPANIES_HOUSE_API = "https://api.company-information.service.gov.uk"
 COMPANIES_HOUSE_SITE = "https://find-and-update.company-information.service.gov.uk"
 COMPANIES_HOUSE_API_KEY = "COMPANIES_HOUSE_API_KEY"
+
+logger = logging.getLogger(__name__)
 
 
 class _Company(BaseModel):
@@ -188,8 +191,9 @@ async def _search_companies(client: httpx.AsyncClient, query: str) -> tuple[list
 async def companies_house_check(name: str) -> CheckResult:
     api_key = os.environ.get(COMPANIES_HOUSE_API_KEY)
     if not api_key:
+        logger.warning("Companies House not searched: %s is not set", COMPANIES_HOUSE_API_KEY)
         return _manual_company_check(
-            name, f"Companies House not searched: {COMPANIES_HOUSE_API_KEY} is not set"
+            name, "Companies House not searched: the server has no API key for it"
         )
     candidate = _name_words(name)
     if not candidate:
