@@ -40,14 +40,99 @@ class _Company(BaseModel):
 
 class _CompanySearch(BaseModel):
     items: list[_Company] = []
+    total_results: int | None = None
+
+
+# Schedule 3 para 4 to SI 2015/17: symbols that count as the same as these words.
+_SYMBOL_WORDS = {
+    "&": "and",
+    "+": "plus",
+    "@": "at",
+    "£": "pound",
+    "€": "euro",
+    "$": "dollar",
+    "¥": "yen",
+    "%": "percent",
+}
+# Schedule 2 to SI 2015/17: company-type endings, disregarded at the end (Schedule 3 para 3).
+_COMPANY_TYPES = tuple(
+    tuple(ending.split())
+    for ending in (
+        "limited", "ltd", "cyfyngedig", "cyf", "unlimited", "anghyfyngedig",
+        "public limited company", "plc", "cwmni cyfyngedig cyhoeddus", "ccc",
+        "community interest company", "cic", "cwmni buddiant cymunedol", "cbc",
+        "community interest public limited company", "community interest plc",
+        "cwmni buddiant cymunedol cyhoeddus cyfyngedig", "cwmni buddiant cymunedol ccc",
+        "right to enfranchisement", "rte", "hawl i ryddfreiniad", "right to manage", "rtm",
+        "cwmni rtm cyfyngedig", "uk economic interest grouping", "ukeig",
+        "investment company with variable capital", "cwmni buddsoddi a chyfalaf newidiol",
+        "limited partnership", "partneriaeth cyfyngedig", "limited liability partnership",
+        "partneriaeth atebolrwydd cyfyngedig", "open ended investment company",
+        "cwmni buddsoddiad penagored", "charitable incorporated organisation",
+        "sefydliad elusennol corfforedig", "industrial and provident society",
+        "co operative society", "protected cell company", "pcc limited", "pcc ltd",
+        "cwmni unedau gwarchodedig", "cug cyfyngedig", "cug cyf", "community benefit society",
+        "lp", "pc", "llp", "pac", "cio", "sec",
+    )
+)  # fmt: skip
+# Schedule 3 para 5 to SI 2015/17: disregarded at the end, alone or in any combination.
+_ENDINGS = tuple(
+    tuple(ending.split())
+    for ending in (
+        "and co", "and company", "biz", "co", "co uk", "com", "company", "eu", "gb",
+        "great britain", "net", "ni", "northern ireland", "org", "org uk", "uk",
+        "united kingdom", "wales", "and cwmni", "ar cwmni", "cwmni", "cym", "cymru", "du", "pf",
+        "prydain fawr", "y deyrnas unedig",
+    )
+)  # fmt: skip
+# Schedule 3 para 4 to SI 2015/17: words that count as the same as these digits.
+_SAME_WORDS = {
+    "zero": "0", "o": "0", "one": "1", "two": "2", "to": "2", "too": "2", "three": "3",
+    "four": "4", "for": "4", "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}  # fmt: skip
+
+
+def _strip_ending(
+    words: tuple[str, ...], endings: tuple[tuple[str, ...], ...]
+) -> tuple[tuple[str, ...], bool]:
+    """The words without the longest of the endings they end with, and whether one was."""
+    for ending in sorted(endings, key=len, reverse=True):
+        if words[len(words) - len(ending) :] == ending:
+            return words[: len(words) - len(ending)], True
+    return words, False
 
 
 def _name_words(name: str) -> tuple[str, ...]:
-    """The words Companies House compares: case, punctuation, a trailing "Limited"/"Ltd" and
-    web endings are ignored."""
-    name = re.sub(r"\W*\b(limited|ltd)\W*$", "", name.strip().lower())
-    name = re.sub(r"\.(com|co\.uk|net|org)$", "", name.strip())
-    return tuple(re.findall(r"[^\W_]+", name))
+    """The words Companies House compares, following its "same as" rules (Schedule 3 to
+    SI 2015/17): case, accents, punctuation, a company-type ending, endings such as "& Co", "UK"
+    and ".com", and a leading "The" or "www" are ignored, and "&" reads as "and".
+
+    Approximations: accent folding stands in for the paragraph 2 character table, symbols are
+    read as words even when not separated by spaces, and a leading "@" is not dropped.
+    """
+    text = unicodedata.normalize("NFD", name).casefold()
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    for symbol, word in _SYMBOL_WORDS.items():
+        text = text.replace(symbol, f" {word} ")
+    text = re.sub(r"['’]", "", text)
+    text = re.sub(r"\bper\s+cent(?:um)?\b|\bpercentum\b", "percent", text)
+    words, _ = _strip_ending(tuple(re.findall(r"[^\W_]+", text)), _COMPANY_TYPES)
+    stripped = True
+    while stripped and words:
+        words, stripped = _strip_ending(words, _ENDINGS)
+    while words[:1] in (("the",), ("www",)):
+        words = words[1:]
+    return words
+
+
+def _comparable(words: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(_SAME_WORDS.get(word, word) for word in words)
+
+
+def _same_as_key(words: tuple[str, ...]) -> str:
+    """Schedule 3 paras 7, 8 and 10: a trailing "s", anything past 60 characters and spaces
+    are ignored. Applied to the whole name, so a plural mid-name still counts for near matches."""
+    return " ".join(_comparable(words)).removesuffix("s")[:60].replace(" ", "")
 
 
 def _contains_words(longer: tuple[str, ...], shorter: tuple[str, ...]) -> bool:
@@ -74,6 +159,32 @@ def _company_finding(status: CheckStatus, company: _Company) -> CheckResult:
     )
 
 
+_SEARCH_PAGE_SIZE = 100
+# Companies House refuses pages past a few hundred results, so larger searches can't be read whole.
+_MAX_SEARCH_RESULTS = 400
+
+
+async def _search_companies(client: httpx.AsyncClient, query: str) -> tuple[list[_Company], int]:
+    """Pages through the search; returns the companies read and how many the search found."""
+    companies: list[_Company] = []
+    total: int | None = None
+    while True:
+        response = await client.get(
+            COMPANIES_HOUSE_API + "/search/companies",
+            params={"q": query, "items_per_page": _SEARCH_PAGE_SIZE, "start_index": len(companies)},
+        )
+        response.raise_for_status()
+        page = _CompanySearch.model_validate_json(response.content)
+        companies += page.items
+        if page.total_results is not None:
+            total = page.total_results
+        if total is None:
+            if len(page.items) < _SEARCH_PAGE_SIZE:
+                return companies, len(companies)
+        elif len(companies) >= total or not page.items or total > _MAX_SEARCH_RESULTS:
+            return companies, total
+
+
 async def companies_house_check(name: str) -> CheckResult:
     api_key = os.environ.get(COMPANIES_HOUSE_API_KEY)
     if not api_key:
@@ -85,12 +196,7 @@ async def companies_house_check(name: str) -> CheckResult:
         return _manual_company_check(name, "Nothing left to compare once endings are ignored")
     async with httpx.AsyncClient(auth=httpx.BasicAuth(api_key, "")) as client:
         try:
-            response = await client.get(
-                COMPANIES_HOUSE_API + "/search/companies",
-                params={"q": " ".join(candidate), "items_per_page": 100},
-            )
-            response.raise_for_status()
-            search = _CompanySearch.model_validate_json(response.content)
+            companies, total = await _search_companies(client, " ".join(candidate))
         except httpx.HTTPStatusError as e:
             why = f"Companies House search failed (HTTP {e.response.status_code})"
             return _manual_company_check(name, why)
@@ -101,15 +207,24 @@ async def companies_house_check(name: str) -> CheckResult:
 
     live = [
         (company, words)
-        for company in search.items
+        for company in companies
         if company.company_status != "dissolved" and (words := _name_words(company.title))
     ]
+    key = _same_as_key(candidate)
     for company, words in live:
-        if "".join(words) == "".join(candidate):
+        if _same_as_key(words) == key:
             return _company_finding(CheckStatus.CONFLICT, company)
+    near = _comparable(candidate)
     for company, words in live:
-        if _contains_words(words, candidate) or _contains_words(candidate, words):
+        words = _comparable(words)
+        if _contains_words(words, near) or _contains_words(near, words):
             return _company_finding(CheckStatus.POSSIBLE_CONFLICT, company)
+    if len(companies) < total:
+        return _manual_company_check(
+            name,
+            f"Companies House found {total:,} possible matches and only {len(companies)} could "
+            "be read; none of those is the same name or a near match",
+        )
     return CheckResult(status=CheckStatus.CLEAR)
 
 

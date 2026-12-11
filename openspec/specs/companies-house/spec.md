@@ -8,7 +8,7 @@ A UK company cannot be registered with a name that Companies House treats as the
 
 ### Requirement: Names are compared the way Companies House compares them
 
-The system SHALL treat a candidate as the same as an existing name when they match after ignoring case, spaces, punctuation, the company-type endings "Limited" and "Ltd", and web endings such as ".com", ".co.uk", ".net" and ".org".
+The system SHALL treat a candidate as the same as an existing name when they match under the "same as" rules of Schedule 3 to SI 2015/17: ignoring case, spaces, punctuation and accents; company-type endings such as "Limited", "Ltd", "PLC", "LLP" and "CIC"; endings such as "& Co", "Company", "UK" and web endings such as ".com", ".co.uk", ".net" and ".org"; a leading "The" or "www"; and a trailing "s". It SHALL also treat "&" as "and", "+" as "plus", and numbers as their words (including "to" and "too" as 2 and "for" as 4).
 
 #### Scenario: Web ending ignored
 - GIVEN an active company named "Interstellar AI Ltd"
@@ -18,6 +18,21 @@ The system SHALL treat a candidate as the same as an existing name when they mat
 #### Scenario: Case and spacing ignored
 - GIVEN an active company named "Blue Fern Limited"
 - WHEN the candidate "BLUEFERN" is checked
+- THEN the Companies House result is a conflict with that company
+
+#### Scenario: "&" and "and" are the same
+- GIVEN an active company named "FERN & MOSS LIMITED"
+- WHEN the candidate "Fern and Moss" is checked
+- THEN the Companies House result is a conflict with that company
+
+#### Scenario: Leading "The", plural and PLC ignored
+- GIVEN an active company named "BLUE FERN LTD"
+- WHEN the candidate "The Blue Ferns PLC" is checked
+- THEN the Companies House result is a conflict with that company
+
+#### Scenario: Same name on a later page of results
+- GIVEN the search finds 250 companies and "BLUE FERN LTD" is on the third page of results
+- WHEN the candidate "Blue Fern" is checked
 - THEN the Companies House result is a conflict with that company
 
 ### Requirement: Only live companies conflict
@@ -45,4 +60,13 @@ If the register cannot be searched, the system SHALL report the Companies House 
 #### Scenario: Search fails
 - GIVEN the Companies House search cannot be reached
 - WHEN a candidate is checked
+- THEN its Companies House result is "check manually" with a search link
+
+### Requirement: An incomplete search means manual check
+
+If the search finds more companies than can be read, and none of those read is the same as the candidate or a near match, the system SHALL report the Companies House check as needing a manual check, with a link to search the register, rather than reporting it clear.
+
+#### Scenario: Too many matches to read
+- GIVEN the search finds 10,000 companies and none of the first 100 is the same as or a near match for the candidate
+- WHEN the candidate is checked
 - THEN its Companies House result is "check manually" with a search link

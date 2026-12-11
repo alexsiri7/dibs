@@ -4,7 +4,7 @@ Check a shortlist of candidate business names in one go before you commit to one
 
 For each name, Dibs looks at:
 
-- **Companies House** — applying the "same as" comparison rules (case, spacing, punctuation, "Ltd"/"Limited" and web endings ignored), plus near matches.
+- **Companies House** — applying the statutory "same as" comparison rules (case, spacing, punctuation, company-type endings like "Ltd"/"PLC", "& Co"/"UK"/web endings, a leading "The" and a trailing "s" ignored; "&" reads as "and"), plus near matches. When Companies House finds more matches than it lets Dibs read and none of those read is a match, the result is "check manually".
 - **Domains** — via RDAP, for configurable endings (default `.com`, `.co.uk`, `.ai`, `.io`).
 - **UK trademarks** — classes 9 and 42 (software), or a manual-check link where no reliable automated search exists.
 
