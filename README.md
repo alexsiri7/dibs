@@ -46,7 +46,7 @@ The HTTP server (`dibs-http`) also needs these; `.env.example` lists them all.
 - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` — a Google OAuth web client whose redirect URI is `<PUBLIC_BASE_URL>/oauth/callback`.
 - `PUBLIC_BASE_URL` — the server's public URL, e.g. `https://dibs.interstellarai.net`. Access and refresh tokens are bound to it (as their issuer and audience), so changing it signs everyone out.
 
-`/health` works without any of them; the OAuth endpoints answer 503 naming whichever one is missing.
+`dibs-http` refuses to start, naming what is wrong, unless all of them except `ALLOWED_GOOGLE_SUB` are set and `PUBLIC_BASE_URL` is an `https://` URL, so a misconfigured deploy fails its `/health` check. The OAuth endpoints likewise answer 503 when the configuration is incomplete, without saying what is missing; the server log names it.
 
 ## Deploying (Railway)
 

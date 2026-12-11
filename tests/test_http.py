@@ -582,7 +582,13 @@ async def test_authorize_rejects_unregistered_redirect_or_forged_client(
     assert "location" not in response.headers
 
 
-async def test_oauth_endpoints_report_missing_config(
+def assert_unconfigured(response: httpx.Response, variable: str) -> None:
+    assert response.status_code == 503
+    assert response.json()["error"] == "server_error"
+    assert variable not in response.text
+
+
+async def test_oauth_endpoints_report_missing_config_without_naming_it(
     oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client_id = await register(client)
@@ -597,11 +603,10 @@ async def test_oauth_endpoints_report_missing_config(
         },
     )
 
-    assert response.status_code == 503
-    assert oauth.GOOGLE_CLIENT_ID in response.json()["error_description"]
+    assert_unconfigured(response, oauth.GOOGLE_CLIENT_ID)
 
 
-async def test_callback_reports_missing_allowed_email(
+async def test_callback_reports_missing_allowed_email_without_naming_it(
     oauth_env: None,
     client: httpx.AsyncClient,
     respx_mock: respx.MockRouter,
@@ -612,11 +617,10 @@ async def test_callback_reports_missing_allowed_email(
 
     response = await sign_in(client)
 
-    assert response.status_code == 503
-    assert oauth.ALLOWED_EMAIL in response.json()["error_description"]
+    assert_unconfigured(response, oauth.ALLOWED_EMAIL)
 
 
-async def test_refresh_reports_missing_allowed_email(
+async def test_refresh_reports_missing_allowed_email_without_naming_it(
     oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     refresh_token = oauth.create_refresh_token("g-123", OWNER, "client-1")
@@ -626,8 +630,47 @@ async def test_refresh_reports_missing_allowed_email(
         "/oauth/token", data={"grant_type": "refresh_token", "refresh_token": refresh_token}
     )
 
-    assert response.status_code == 503
-    assert oauth.ALLOWED_EMAIL in response.json()["error_description"]
+    assert_unconfigured(response, oauth.ALLOWED_EMAIL)
+
+
+async def test_non_https_public_base_url_is_not_configured(
+    oauth_env: None, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = oauth.create_access_token("g-123", OWNER)
+    monkeypatch.setenv(oauth.PUBLIC_BASE_URL, "http://dibs.example")
+
+    metadata = await client.get("/.well-known/oauth-authorization-server")
+    mcp_call = await client.post("/mcp", headers={"Authorization": f"Bearer {token}"})
+
+    assert_unconfigured(metadata, oauth.PUBLIC_BASE_URL)
+    assert mcp_call.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        (oauth.SECRET_KEY, None),
+        (oauth.GOOGLE_CLIENT_SECRET, None),
+        (oauth.PUBLIC_BASE_URL, None),
+        (oauth.PUBLIC_BASE_URL, "http://dibs.example"),
+    ],
+)
+def test_main_refuses_to_start_misconfigured(
+    oauth_env: None, monkeypatch: pytest.MonkeyPatch, variable: str, value: str | None
+) -> None:
+    if value is None:
+        monkeypatch.delenv(variable)
+    else:
+        monkeypatch.setenv(variable, value)
+    started = []
+    monkeypatch.setattr(app.uvicorn, "run", lambda *args, **kwargs: started.append(args))
+
+    with pytest.raises(SystemExit) as exit_info:
+        app.main()
+
+    assert exit_info.value.code != 0
+    assert variable in str(exit_info.value.code)
+    assert started == []
 
 
 async def test_mcp_answers_on_the_public_host(oauth_env: None) -> None:
@@ -662,7 +705,9 @@ async def test_mcp_answers_on_the_public_host(oauth_env: None) -> None:
     assert_security_headers(response)
 
 
-def test_access_log_omits_oauth_query_values(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_access_log_omits_oauth_query_values(
+    oauth_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     run_kwargs = {}
     monkeypatch.setattr(app.uvicorn, "run", lambda _app, **kwargs: run_kwargs.update(kwargs))
     app.main()
