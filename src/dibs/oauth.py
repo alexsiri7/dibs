@@ -21,7 +21,6 @@ import base64
 import functools
 import hashlib
 import logging
-import os
 import secrets
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -32,98 +31,33 @@ import jwt
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
+from dibs.config import (
+    ALLOWED_EMAIL,
+    ALLOWED_GOOGLE_SUB,
+    GOOGLE_CLIENT_ID,
+    NotConfiguredError,
+    base_url,
+    env,
+    optional_env,
+    secret_key,
+    tokens_not_before,
+)
 from dibs.google_oidc import (
     GOOGLE_AUTHORIZE_URL,
-    GOOGLE_CLIENT_ID,
-    GOOGLE_CLIENT_SECRET,
-    GOOGLE_TOKEN_URL,  # noqa: F401 (re-exported as oauth.GOOGLE_TOKEN_URL)
+    ForeignIdTokenError,
+    GoogleSignInError,
     exchange_google_code,
 )
-from dibs.oauth_store import (
-    MAX_PENDING,  # noqa: F401 (re-exported as oauth.MAX_PENDING)
-    PENDING_TTL,
-    OAuthUnavailableError,
-    StoreFullError,  # noqa: F401 (re-exported as oauth.StoreFullError)
-    _auth_codes,
-    _purge_expired,  # noqa: F401 (re-exported as oauth._purge_expired)
-    _store,
-    _take,
-)
+from dibs.oauth_store import PENDING_TTL, OAuthUnavailableError, _auth_codes, _store, _take
 from dibs.server import mcp
 
 logger = logging.getLogger(__name__)
 
-SECRET_KEY = "SECRET_KEY"
-ALLOWED_EMAIL = "ALLOWED_EMAIL"
-ALLOWED_GOOGLE_SUB = "ALLOWED_GOOGLE_SUB"
-PUBLIC_BASE_URL = "PUBLIC_BASE_URL"
-TOKENS_NOT_BEFORE = "TOKENS_NOT_BEFORE"
-
 ACCESS_TOKEN_TTL = 60 * 60
 REFRESH_TOKEN_TTL = 60 * 60 * 24 * 30
 SESSION_MAX_AGE = 60 * 60 * 24 * 90
-# Anyone can mint HS256-signed client IDs at /oauth/register, so a short key can be cracked offline.
-SECRET_KEY_MIN_BYTES = 32
 
 SCOPE = "mcp"
-
-
-class NotConfiguredError(OAuthUnavailableError):
-    """A required environment variable is unset or invalid.
-
-    The message names the variable, so it goes to the server log, never to the client.
-    """
-
-    description = "The server is not configured"
-
-
-def _env(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        raise NotConfiguredError(f"{name} is not set")
-    return value
-
-
-def _secret_key() -> str:
-    key = _env(SECRET_KEY)
-    if len(key.encode()) < SECRET_KEY_MIN_BYTES:
-        raise NotConfiguredError(f"{SECRET_KEY} is shorter than {SECRET_KEY_MIN_BYTES} bytes")
-    return key
-
-
-def _base_url() -> str:
-    base = _env(PUBLIC_BASE_URL)
-    parts = urlsplit(base)
-    if parts.scheme != "https" or not parts.hostname:
-        raise NotConfiguredError(f"{PUBLIC_BASE_URL} is not an https:// URL with a host")
-    return base.rstrip("/")
-
-
-def _tokens_not_before() -> int:
-    value = os.environ.get(TOKENS_NOT_BEFORE)
-    if not value:
-        return 0
-    try:
-        return int(value)
-    except ValueError:
-        raise NotConfiguredError(f"{TOKENS_NOT_BEFORE} is not a Unix timestamp") from None
-
-
-def config_problems() -> list[str]:
-    """What the HTTP server's configuration is missing, or has wrong."""
-    required = [ALLOWED_EMAIL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET]
-    checks = [functools.partial(_env, name) for name in required] + [
-        _secret_key,
-        _base_url,
-        _tokens_not_before,
-    ]
-    problems = []
-    for check in checks:
-        try:
-            check()
-        except NotConfiguredError as exc:
-            problems.append(str(exc))
-    return problems
 
 
 def _callback_url(base: str) -> str:
@@ -143,7 +77,7 @@ def _unavailable_as_503(handler: Handler) -> Handler:
         try:
             return await handler(request)
         except OAuthUnavailableError as exc:
-            if isinstance(exc, NotConfiguredError):
+            if isinstance(exc, NotConfiguredError | GoogleSignInError):
                 logger.error("%s unavailable: %s", request.url.path, exc)
             description = exc.description
         return JSONResponse(
@@ -154,14 +88,14 @@ def _unavailable_as_503(handler: Handler) -> Handler:
 
 
 def _account_allowed(sub: str, email: str) -> bool:
-    if email.casefold() != _env(ALLOWED_EMAIL).casefold():
+    if email.casefold() != env(ALLOWED_EMAIL).casefold():
         return False
-    allowed_sub = os.environ.get(ALLOWED_GOOGLE_SUB)
+    allowed_sub = optional_env(ALLOWED_GOOGLE_SUB)
     return not allowed_sub or sub == allowed_sub
 
 
 def _create_token(sub: str, email: str, typ: str, ttl: int, **extra: Any) -> str:
-    base = _base_url()
+    base = base_url()
     now = int(time.time())
     claims = {
         **extra,
@@ -173,7 +107,7 @@ def _create_token(sub: str, email: str, typ: str, ttl: int, **extra: Any) -> str
         "iat": now,
         "exp": now + ttl,
     }
-    return jwt.encode(claims, _secret_key(), algorithm="HS256")
+    return jwt.encode(claims, secret_key(), algorithm="HS256")
 
 
 def create_access_token(sub: str, email: str) -> str:
@@ -197,7 +131,7 @@ def _signed_claims(
 ) -> dict[str, Any] | None:
     try:
         claims = jwt.decode(
-            token, _secret_key(), algorithms=["HS256"], issuer=issuer, audience=audience
+            token, secret_key(), algorithms=["HS256"], issuer=issuer, audience=audience
         )
     except (jwt.PyJWTError, NotConfiguredError):
         return None
@@ -205,13 +139,13 @@ def _signed_claims(
 
 
 def _user_claims(token: str, typ: str) -> dict[str, Any] | None:
-    base = _base_url()
+    base = base_url()
     claims = _signed_claims(token, typ, issuer=base, audience=_resource_url(base))
     if claims is None or not _account_allowed(
         str(claims.get("sub", "")), str(claims.get("email", ""))
     ):
         return None
-    if claims.get("iat", 0) < _tokens_not_before():
+    if claims.get("iat", 0) < tokens_not_before():
         return None
     return claims
 
@@ -255,6 +189,16 @@ def _bad_request(description: str) -> JSONResponse:
     )
 
 
+def _access_denied() -> JSONResponse:
+    return JSONResponse(
+        {
+            "error": "access_denied",
+            "error_description": "This Google account is not allowed to use Dibs",
+        },
+        status_code=403,
+    )
+
+
 def _unknown_resource(params: Mapping[str, Any], base: str) -> bool:
     """Whether the request names an RFC 8707 ``resource`` other than this server's /mcp."""
     resource = params.get("resource")
@@ -282,7 +226,7 @@ def _registered_redirect_uris(client_id: str) -> list[str]:
 @mcp.custom_route("/.well-known/oauth-protected-resource", methods=["GET"])
 @_unavailable_as_503
 async def protected_resource_metadata(_request: Request) -> Response:
-    base = _base_url()
+    base = base_url()
     return JSONResponse(
         {
             "resource": _resource_url(base),
@@ -296,7 +240,7 @@ async def protected_resource_metadata(_request: Request) -> Response:
 @mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])
 @_unavailable_as_503
 async def authorization_server_metadata(_request: Request) -> Response:
-    base = _base_url()
+    base = base_url()
     return JSONResponse(
         {
             "issuer": base,
@@ -330,7 +274,7 @@ async def register(request: Request) -> Response:
         return JSONResponse({"error": "invalid_redirect_uri"}, status_code=400)
     client_id = jwt.encode(
         {"typ": "client", "redirect_uris": redirect_uris, "iat": int(time.time())},
-        _secret_key(),
+        secret_key(),
         algorithm="HS256",
     )
     # The rest of the requested metadata is replaced (RFC 7591 §3.2.1) by what this server
@@ -355,9 +299,9 @@ async def register(request: Request) -> Response:
 @mcp.custom_route("/oauth/authorize", methods=["GET"])
 @_unavailable_as_503
 async def authorize(request: Request) -> Response:
-    _secret_key()
-    google_client_id = _env(GOOGLE_CLIENT_ID)
-    base = _base_url()
+    secret_key()
+    google_client_id = env(GOOGLE_CLIENT_ID)
+    base = base_url()
 
     params = request.query_params
     client_id = params.get("client_id", "")
@@ -382,7 +326,7 @@ async def authorize(request: Request) -> Response:
             "client_id": client_id,
             "exp": int(time.time()) + PENDING_TTL,
         },
-        _secret_key(),
+        secret_key(),
         algorithm="HS256",
     )
     google_params = {
@@ -399,7 +343,7 @@ async def authorize(request: Request) -> Response:
 @mcp.custom_route("/oauth/callback", methods=["GET"])
 @_unavailable_as_503
 async def callback(request: Request) -> Response:
-    base = _base_url()
+    base = base_url()
     params = request.query_params
     if params.get("error"):
         return _bad_request(f"Google sign-in failed: {params['error']}")
@@ -410,22 +354,22 @@ async def callback(request: Request) -> Response:
     if login is None:
         return _bad_request("Invalid or expired login")
 
-    user = await exchange_google_code(code, _callback_url(base))
-    if user is None:
-        return JSONResponse(
-            {
-                "error": "access_denied",
-                "error_description": "This Google account is not allowed to use Dibs",
-            },
-            status_code=403,
-        )
+    try:
+        user = await exchange_google_code(code, _callback_url(base))
+    except ForeignIdTokenError:
+        logger.warning("Google id_token was not issued for this client")
+        return _access_denied()
+    if not user.email_verified or not _account_allowed(user.sub, user.email):
+        logger.warning("Refused sign-in for an account at %s", user.email.rpartition("@")[2])
+        return _access_denied()
 
     auth_code = secrets.token_urlsafe(32)
     _store(
         _auth_codes,
         auth_code,
         {
-            **user,
+            "sub": user.sub,
+            "email": user.email,
             "code_challenge": login["code_challenge"],
             "redirect_uri": login["redirect_uri"],
             "client_id": login["client_id"],
@@ -443,8 +387,8 @@ async def callback(request: Request) -> Response:
 @mcp.custom_route("/oauth/token", methods=["POST"])
 @_unavailable_as_503
 async def token(request: Request) -> Response:
-    _secret_key()
-    base = _base_url()
+    secret_key()
+    base = base_url()
     form = await request.form()
     grant_type = str(form.get("grant_type", ""))
     if _unknown_resource(form, base):

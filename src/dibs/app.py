@@ -15,7 +15,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 from uvicorn.config import LOGGING_CONFIG
 
-from dibs import oauth
+from dibs import config, oauth
 from dibs.server import mcp
 
 PUBLIC_PREFIXES = ("/.well-known/", "/oauth/")
@@ -43,12 +43,12 @@ def _bearer_token(scope: Scope) -> str | None:
 
 def _on_public_host(scope: Scope) -> bool:
     # A DNS-rebinding page reaches us under its own hostname, which its Host header carries.
-    public_host = urlsplit(os.environ.get(oauth.PUBLIC_BASE_URL, "")).netloc.lower()
+    public_host = urlsplit(config.public_base_url()).netloc.lower()
     return bool(public_host) and Headers(scope=scope).get("host", "").lower() == public_host
 
 
 def _challenge() -> str:
-    base = os.environ.get(oauth.PUBLIC_BASE_URL, "").rstrip("/")
+    base = config.public_base_url()
     if not base:
         return 'Bearer error="invalid_token"'
     return (
@@ -117,7 +117,7 @@ def log_config() -> dict:
 
 
 def main() -> None:
-    if problems := oauth.config_problems():
+    if problems := config.config_problems():
         sys.exit("dibs-http is not configured: " + "; ".join(problems))
     uvicorn.run(
         build_app(),

@@ -32,6 +32,7 @@ src/dibs/
   names.py    Companies House "same as"/near-match rules and the domain label (pure)
   app.py      HTTP app: /health and the bearer-token gate on /mcp
   oauth.py    OAuth 2.1 endpoints with Google sign-in for one account
+  config.py   OAuth/public-URL settings read from environment variables
 tests/        pytest suite
 ```
 
