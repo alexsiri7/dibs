@@ -11,7 +11,7 @@ import pytest
 import respx
 from uvicorn.logging import AccessFormatter
 
-from dibs import app, oauth
+from dibs import app, oauth, oauth_store
 from dibs.server import mcp
 
 SECRET = "s" * 48
@@ -405,6 +405,56 @@ async def test_sign_in_flow_for_allowed_account(
     assert reused.json()["error"] == "invalid_grant"
 
 
+async def test_authorize_flood_does_not_block_sign_in(
+    oauth_env: None,
+    client: httpx.AsyncClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(oauth_store, "MAX_PENDING", 2)
+    respx_mock.post(oauth.GOOGLE_TOKEN_URL).respond(json={"id_token": google_id_token(OWNER)})
+    attacker = await register(client)
+    for _ in range(5):
+        await authorize(client, attacker)
+
+    assert issued_code(await sign_in(client))
+
+
+def login_state(key: str = SECRET, typ: str = "login", expires_in: int = 600) -> str:
+    return jwt.encode(
+        {
+            "typ": typ,
+            "client_state": "client-state",
+            "redirect_uri": CLIENT_REDIRECT,
+            "code_challenge": challenge(VERIFIER),
+            "client_id": "any-client",
+            "exp": int(time.time()) + expires_in,
+        },
+        key,
+        algorithm="HS256",
+    )
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        pytest.param(login_state(key="k" * 48), id="other-key"),
+        pytest.param(login_state(expires_in=-1), id="expired"),
+        pytest.param(login_state(typ="client"), id="client-id"),
+        pytest.param("not-a-state", id="random"),
+    ],
+)
+async def test_callback_rejects_forged_or_expired_state(
+    oauth_env: None, client: httpx.AsyncClient, respx_mock: respx.MockRouter, state: str
+) -> None:
+    response = await client.get("/oauth/callback", params={"code": "g", "state": state})
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_request"
+    assert "location" not in response.headers
+    assert not respx_mock.calls
+
+
 def session_start(refresh_token: str) -> int:
     return jwt.decode(refresh_token, options={"verify_signature": False})["auth_time"]
 
@@ -504,7 +554,6 @@ async def test_other_google_accounts_are_refused(
     assert callback.status_code == 403
     assert "location" not in callback.headers
     assert oauth._auth_codes == {}
-    assert oauth._pending_logins == {}
     refused_email = jwt.decode(id_token, options={"verify_signature": False})["email"]
     assert refused_email not in caplog.text
 

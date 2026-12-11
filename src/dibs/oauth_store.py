@@ -1,4 +1,4 @@
-"""In-memory stores for pending logins and authorization codes, with TTL eviction."""
+"""In-memory store for authorization codes, with TTL eviction."""
 
 import time
 from typing import Any
@@ -14,12 +14,11 @@ class OAuthUnavailableError(Exception):
 
 
 class StoreFullError(OAuthUnavailableError):
-    """Too many logins are in progress."""
+    """Too many authorization codes are outstanding."""
 
     description = "Too many sign-ins in progress; try again shortly"
 
 
-_pending_logins: dict[str, dict[str, Any]] = {}
 _auth_codes: dict[str, dict[str, Any]] = {}
 
 
